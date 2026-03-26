@@ -1,0 +1,258 @@
+"""
+Python code entity extractor using Tree-sitter.
+Extracts public functions, classes, methods, and type definitions from Python source.
+"""
+
+from typing import Iterator
+from tree_sitter_languages import get_parser
+from app.extraction.base_extractor import BaseExtractor, CodeEntityDict
+from app.extraction.internal_filters import is_internal_name, is_internal_path, has_internal_annotation
+
+
+# File extensions this extractor handles
+PY_EXTENSIONS = {".py"}
+
+# Directories/patterns to skip
+SKIP_PATTERNS = [
+    "__pycache__/", ".venv/", "venv/", "env/", "dist/", "build/",
+    "test_", "_test.py", "tests/", "conftest.py", "setup.py",
+    ".egg-info/", "migrations/",
+]
+
+
+class PythonExtractor(BaseExtractor):
+    """Extracts code entities from Python files using Tree-sitter."""
+
+    def __init__(self):
+        self._parser = get_parser("python")
+
+    def can_handle(self, file_path: str) -> bool:
+        """Check if this file is a Python file and not in a skipped directory."""
+        if not any(file_path.endswith(ext) for ext in PY_EXTENSIONS):
+            return False
+        if any(pattern in file_path for pattern in SKIP_PATTERNS):
+            return False
+        # Check shared internal path patterns (e.g., _internal/, internal/)
+        if is_internal_path(file_path):
+            return False
+        return True
+
+    def _get_node_text(self, node, source_bytes: bytes) -> str:
+        """Extract the text content of a Tree-sitter node."""
+        return source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
+
+    def _is_public_name(self, name: str) -> bool:
+        """Check if a Python identifier is public (no underscore prefix, no internal suffix)."""
+        return not is_internal_name(name, language="python")
+
+    def _has_internal_docstring(self, node, source_bytes: bytes) -> bool:
+        """
+        Check if a function/class has a docstring containing @internal or @private.
+        Python docstrings are the first statement inside the function body.
+        """
+        body = node.child_by_field_name("body")
+        if not body or not body.children:
+            return False
+
+        first_stmt = body.children[0]
+        # Python docstrings are expression_statement containing a string
+        if first_stmt.type == "expression_statement":
+            for child in first_stmt.children:
+                if child.type == "string":
+                    text = self._get_node_text(child, source_bytes)
+                    if has_internal_annotation(text):
+                        return True
+        return False
+
+    def _extract_function_signature(self, node, source_bytes: bytes) -> str:
+        """Build a readable function signature including parameters and return type."""
+        name = ""
+        params = ""
+        return_type = ""
+
+        name_node = node.child_by_field_name("name")
+        if name_node:
+            name = self._get_node_text(name_node, source_bytes)
+
+        params_node = node.child_by_field_name("parameters")
+        if params_node:
+            params = self._get_node_text(params_node, source_bytes)
+
+        return_node = node.child_by_field_name("return_type")
+        if return_node:
+            return_type = f" -> {self._get_node_text(return_node, source_bytes)}"
+
+        return self._clean_signature(f"{name}{params}{return_type}")
+
+    def _get_decorators(self, node, source_bytes: bytes) -> list[str]:
+        """Get all decorator names applied to a function or class."""
+        decorators = []
+        # Walk backward through siblings to find decorator nodes
+        prev = node.prev_named_sibling
+        while prev and prev.type == "decorator":
+            decorators.append(self._get_node_text(prev, source_bytes))
+            prev = prev.prev_named_sibling
+        return decorators
+
+    def _is_dataclass_or_protocol(self, node, source_bytes: bytes) -> bool:
+        """Check if a class uses @dataclass decorator or inherits from Protocol/TypedDict."""
+        # Check decorators
+        decorators = self._get_decorators(node, source_bytes)
+        for dec in decorators:
+            if "dataclass" in dec:
+                return True
+
+        # Check superclasses
+        superclass_node = node.child_by_field_name("superclasses")
+        if superclass_node:
+            text = self._get_node_text(superclass_node, source_bytes)
+            if any(base in text for base in ("Protocol", "TypedDict", "BaseModel", "NamedTuple")):
+                return True
+
+        return False
+
+    def _extract_class_methods(
+        self, class_node, class_name: str, file_path: str, source_bytes: bytes
+    ) -> Iterator[CodeEntityDict]:
+        """Extract public methods from a class body."""
+        body = class_node.child_by_field_name("body")
+        if not body:
+            return
+
+        for child in body.children:
+            if child.type == "decorated_definition":
+                # Method with decorators — find the actual function_definition inside
+                func_def = None
+                for sub in child.children:
+                    if sub.type == "function_definition":
+                        func_def = sub
+                        break
+                if not func_def:
+                    continue
+                child = func_def
+
+            if child.type != "function_definition":
+                continue
+
+            name_node = child.child_by_field_name("name")
+            if not name_node:
+                continue
+            method_name = self._get_node_text(name_node, source_bytes)
+
+            # Skip private/protected methods and dunder methods
+            if not self._is_public_name(method_name):
+                continue
+
+            # Skip @internal/@private docstrings
+            if self._has_internal_docstring(child, source_bytes):
+                continue
+
+            yield {
+                "name": method_name,
+                "type": "method",
+                "filePath": file_path,
+                "lineStart": child.start_point[0] + 1,
+                "lineEnd": child.end_point[0] + 1,
+                "signature": self._extract_function_signature(child, source_bytes),
+                "parentName": class_name,
+                "isExported": True,
+                "isSupportingType": False,
+            }
+
+    def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
+        """Parse a Python file and yield all public code entities."""
+        tree = self._parser.parse(source_bytes)
+        root = tree.root_node
+
+        # Check if this is an __init__.py — all top-level defs are "exported"
+        is_init = file_path.endswith("__init__.py")
+
+        # Try to find __all__ to determine explicit exports
+        all_exports: set[str] | None = None
+        for child in root.children:
+            if child.type == "expression_statement":
+                for sub in child.children:
+                    if sub.type == "assignment":
+                        left = sub.child_by_field_name("left")
+                        right = sub.child_by_field_name("right")
+                        if left and self._get_node_text(left, source_bytes) == "__all__":
+                            if right:
+                                # Parse the list of exported names
+                                text = self._get_node_text(right, source_bytes)
+                                # Extract names from list like ["foo", "bar"]
+                                all_exports = set()
+                                for name in text.replace("[", "").replace("]", "").split(","):
+                                    name = name.strip().strip("'\"")
+                                    if name:
+                                        all_exports.add(name)
+
+        for child in root.children:
+            # Handle decorated definitions (unwrap decorator to get the actual def/class)
+            actual_node = child
+            if child.type == "decorated_definition":
+                for sub in child.children:
+                    if sub.type in ("function_definition", "class_definition"):
+                        actual_node = sub
+                        break
+
+            if actual_node.type == "function_definition":
+                name_node = actual_node.child_by_field_name("name")
+                if not name_node:
+                    continue
+                name = self._get_node_text(name_node, source_bytes)
+
+                # Check if this function should be treated as exported
+                if not self._is_public_name(name):
+                    continue
+                if all_exports is not None and name not in all_exports:
+                    continue
+
+                # Skip @internal/@private
+                if self._has_internal_docstring(actual_node, source_bytes):
+                    continue
+
+                yield {
+                    "name": name,
+                    "type": "function",
+                    "filePath": file_path,
+                    "lineStart": actual_node.start_point[0] + 1,
+                    "lineEnd": actual_node.end_point[0] + 1,
+                    "signature": self._extract_function_signature(actual_node, source_bytes),
+                    "parentName": None,
+                    "isExported": True,
+                    "isSupportingType": False,
+                }
+
+            elif actual_node.type == "class_definition":
+                name_node = actual_node.child_by_field_name("name")
+                if not name_node:
+                    continue
+                name = self._get_node_text(name_node, source_bytes)
+
+                if not self._is_public_name(name):
+                    continue
+                if all_exports is not None and name not in all_exports:
+                    continue
+
+                if self._has_internal_docstring(actual_node, source_bytes):
+                    continue
+
+                # Determine if this class is a supporting type entity
+                is_supporting = self._is_dataclass_or_protocol(actual_node, source_bytes)
+
+                yield {
+                    "name": name,
+                    "type": "type" if is_supporting else "class",
+                    "filePath": file_path,
+                    "lineStart": actual_node.start_point[0] + 1,
+                    "lineEnd": actual_node.end_point[0] + 1,
+                    "signature": name,
+                    "parentName": None,
+                    "isExported": True,
+                    "isSupportingType": is_supporting,
+                }
+
+                # Extract public methods from the class
+                yield from self._extract_class_methods(
+                    actual_node, name, file_path, source_bytes
+                )

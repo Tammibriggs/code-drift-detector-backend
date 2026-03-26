@@ -5,6 +5,10 @@ build/
 dist/
 wheels/
 *.egg-info
+extract-test*.py
+freeapi-nodesdk-main
+local_scan_results.json
+RecoDoc-split.pdf
 
 # Virtual environments
 .venv

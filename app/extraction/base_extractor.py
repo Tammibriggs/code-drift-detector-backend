@@ -1,0 +1,43 @@
+"""
+Abstract base class for all language/framework extractors.
+Each extractor yields CodeEntity dicts from source file bytes.
+"""
+
+from abc import ABC, abstractmethod
+from typing import Iterator
+import re
+
+# Defines what an extracted entity looks like before MongoDB insertion
+CodeEntityDict = dict  # { name, type, filePath, lineStart, lineEnd, signature, parentName, isExported, isSupportingType }
+
+
+class BaseExtractor(ABC):
+    """Abstract base for all language/framework code entity extractors."""
+
+    @abstractmethod
+    def can_handle(self, file_path: str) -> bool:
+        """Returns True if this extractor should process the given file path."""
+        ...
+
+    @staticmethod
+    def _clean_signature(sig: str) -> str:
+        """Collapse whitespace (including newlines) into single spaces."""
+        return re.sub(r"\s+", " ", sig).strip()
+
+    @abstractmethod
+    def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
+        """
+        Parse source code and yield CodeEntity dicts.
+
+        Each dict must contain:
+        - name (str): Entity name, e.g. "getUserSettings"
+        - type (str): One of "function", "method", "class", "interface", "type", "enum", "constant"
+        - filePath (str): Relative file path in the repo
+        - lineStart (int | None): Starting line number (1-indexed)
+        - lineEnd (int | None): Ending line number (1-indexed)
+        - signature (str): Full signature string
+        - parentName (str | None): Parent class name if this is a method
+        - isExported (bool): Whether explicitly exported
+        - isSupportingType (bool): True for interfaces/types/enums (not flagged as undocumented)
+        """
+        ...
