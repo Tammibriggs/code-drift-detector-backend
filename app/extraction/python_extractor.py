@@ -1,6 +1,7 @@
 """
 Python code entity extractor using Tree-sitter.
-Extracts public functions, classes, methods, and type definitions from Python source.
+Extracts public functions, classes, methods, type definitions,
+parameters, class inheritance, and sub-resource accessor fields.
 """
 
 from typing import Iterator
@@ -84,6 +85,205 @@ class PythonExtractor(BaseExtractor):
 
         return self._clean_signature(f"{name}{params}{return_type}")
 
+    def _extract_parameters(self, node, source_bytes: bytes) -> list[dict]:
+        """
+        Extract ordered parameter list from a function/method definition.
+        Skips 'self' and 'cls' parameters.
+        Returns a list of { name, type, defaultValue, isOptional } dicts.
+        """
+        params_node = node.child_by_field_name("parameters")
+        if not params_node:
+            return []
+
+        parameters = []
+        for param in params_node.children:
+            # Skip parentheses, commas, and separators
+            if param.type not in (
+                "identifier", "typed_parameter", "default_parameter",
+                "typed_default_parameter", "list_splat_pattern",
+                "dictionary_splat_pattern",
+            ):
+                continue
+
+            param_info = {
+                "name": "",
+                "type": None,
+                "defaultValue": None,
+                "isOptional": False,
+            }
+
+            if param.type == "identifier":
+                # Plain parameter: def foo(x, y)
+                name = self._get_node_text(param, source_bytes)
+                if name in ("self", "cls"):
+                    continue
+                param_info["name"] = name
+
+            elif param.type == "typed_parameter":
+                # Typed parameter: def foo(x: int, y: str)
+                for child in param.children:
+                    if child.type == "identifier":
+                        name = self._get_node_text(child, source_bytes)
+                        if name in ("self", "cls"):
+                            break
+                        param_info["name"] = name
+                    elif child.type == "type":
+                        param_info["type"] = self._get_node_text(child, source_bytes)
+                if not param_info["name"]:
+                    continue
+
+            elif param.type == "default_parameter":
+                # Default parameter: def foo(x=5)
+                name_node = param.child_by_field_name("name")
+                value_node = param.child_by_field_name("value")
+                if name_node:
+                    name = self._get_node_text(name_node, source_bytes)
+                    if name in ("self", "cls"):
+                        continue
+                    param_info["name"] = name
+                if value_node:
+                    param_info["defaultValue"] = self._get_node_text(value_node, source_bytes)
+                param_info["isOptional"] = True
+
+            elif param.type == "typed_default_parameter":
+                # Typed default: def foo(x: int = 5)
+                for child in param.children:
+                    if child.type == "identifier":
+                        name = self._get_node_text(child, source_bytes)
+                        if name in ("self", "cls"):
+                            break
+                        param_info["name"] = name
+                    elif child.type == "type":
+                        param_info["type"] = self._get_node_text(child, source_bytes)
+                # Find default value (last child that's not identifier/type/colon/equal)
+                for child in reversed(param.children):
+                    if child.type not in ("identifier", "type", ":", "="):
+                        param_info["defaultValue"] = self._get_node_text(child, source_bytes)
+                        break
+                param_info["isOptional"] = True
+                if not param_info["name"]:
+                    continue
+
+            elif param.type == "list_splat_pattern":
+                # *args parameter
+                for child in param.children:
+                    if child.type == "identifier":
+                        param_info["name"] = f"*{self._get_node_text(child, source_bytes)}"
+                param_info["isOptional"] = True
+
+            elif param.type == "dictionary_splat_pattern":
+                # **kwargs parameter
+                for child in param.children:
+                    if child.type == "identifier":
+                        param_info["name"] = f"**{self._get_node_text(child, source_bytes)}"
+                param_info["isOptional"] = True
+
+            if param_info["name"]:
+                parameters.append(param_info)
+
+        return parameters
+
+    def _extract_class_heritage(self, class_node, source_bytes: bytes) -> list[str]:
+        """
+        Extract inheritance chain from a class definition.
+        Handles class Foo(Base, Mixin) syntax.
+        Returns list of parent class names.
+        """
+        superclass_node = class_node.child_by_field_name("superclasses")
+        if not superclass_node:
+            return []
+
+        heritage = []
+        for child in superclass_node.children:
+            if child.type in ("identifier", "attribute"):
+                name = self._get_node_text(child, source_bytes)
+                # Skip known non-inheritable base classes
+                if name not in ("object", "ABC", "metaclass"):
+                    heritage.append(name)
+        return heritage
+
+    def _extract_class_accessors(
+        self, class_node, class_name: str, file_path: str, source_bytes: bytes
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Extract sub-resource accessor fields from __init__ method.
+        Pattern: self.users = Users(self)  →  accessor field
+        """
+        body = class_node.child_by_field_name("body")
+        if not body:
+            return
+
+        # Find the __init__ method
+        init_method = None
+        for child in body.children:
+            if child.type == "function_definition":
+                name_node = child.child_by_field_name("name")
+                if name_node and self._get_node_text(name_node, source_bytes) == "__init__":
+                    init_method = child
+                    break
+
+        if not init_method:
+            return
+
+        init_body = init_method.child_by_field_name("body")
+        if not init_body:
+            return
+
+        for stmt in init_body.children:
+            if stmt.type != "expression_statement":
+                continue
+
+            for expr in stmt.children:
+                if expr.type != "assignment":
+                    continue
+
+                left = expr.child_by_field_name("left")
+                right = expr.child_by_field_name("right")
+
+                if not left or not right:
+                    continue
+
+                # Left side must be self.field_name
+                if left.type != "attribute":
+                    continue
+                left_text = self._get_node_text(left, source_bytes)
+                if not left_text.startswith("self."):
+                    continue
+                field_name = left_text[5:]  # Strip "self."
+
+                # Right side must be a call expression (ClassName(...))
+                if right.type != "call":
+                    continue
+
+                # Get the class being instantiated
+                func_node = right.child_by_field_name("function")
+                if not func_node:
+                    continue
+                instantiated_class = self._get_node_text(func_node, source_bytes)
+
+                # Must be PascalCase (a class instantiation, not a function call)
+                base_name = instantiated_class.split(".")[-1] if "." in instantiated_class else instantiated_class
+                if not base_name or not base_name[0].isupper():
+                    continue
+
+                # Skip internal field names
+                if field_name.startswith("_"):
+                    continue
+
+                yield {
+                    "name": field_name,
+                    "type": "accessor",
+                    "filePath": file_path,
+                    "lineStart": stmt.start_point[0] + 1,
+                    "lineEnd": stmt.end_point[0] + 1,
+                    "signature": base_name,
+                    "parentName": class_name,
+                    "isExported": True,
+                    "isSupportingType": False,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                }
+
     def _get_decorators(self, node, source_bytes: bytes) -> list[str]:
         """Get all decorator names applied to a function or class."""
         decorators = []
@@ -157,6 +357,8 @@ class PythonExtractor(BaseExtractor):
                 "parentName": class_name,
                 "isExported": True,
                 "isSupportingType": False,
+                "parameters": self._extract_parameters(child, source_bytes),
+                "inheritanceChain": [],
             }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
@@ -221,6 +423,8 @@ class PythonExtractor(BaseExtractor):
                     "parentName": None,
                     "isExported": True,
                     "isSupportingType": False,
+                    "parameters": self._extract_parameters(actual_node, source_bytes),
+                    "inheritanceChain": [],
                 }
 
             elif actual_node.type == "class_definition":
@@ -240,6 +444,9 @@ class PythonExtractor(BaseExtractor):
                 # Determine if this class is a supporting type entity
                 is_supporting = self._is_dataclass_or_protocol(actual_node, source_bytes)
 
+                # Extract class inheritance chain
+                heritage = self._extract_class_heritage(actual_node, source_bytes)
+
                 yield {
                     "name": name,
                     "type": "type" if is_supporting else "class",
@@ -250,9 +457,16 @@ class PythonExtractor(BaseExtractor):
                     "parentName": None,
                     "isExported": True,
                     "isSupportingType": is_supporting,
+                    "parameters": [],
+                    "inheritanceChain": heritage,
                 }
 
                 # Extract public methods from the class
                 yield from self._extract_class_methods(
+                    actual_node, name, file_path, source_bytes
+                )
+
+                # Extract sub-resource accessor fields from __init__
+                yield from self._extract_class_accessors(
                     actual_node, name, file_path, source_bytes
                 )

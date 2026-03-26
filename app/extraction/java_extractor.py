@@ -1,6 +1,7 @@
 """
 Java code entity extractor using Tree-sitter.
-Extracts public classes, interfaces, methods, enums, and constants.
+Extracts public classes, interfaces, methods, enums, parameters,
+class/interface inheritance, and sub-resource accessor fields.
 """
 
 from typing import Iterator
@@ -85,11 +86,172 @@ class JavaExtractor(BaseExtractor):
 
         return self._clean_signature(f"{return_type}{name}{params}")
 
+    def _extract_parameters(self, node, source_bytes: bytes) -> list[dict]:
+        """
+        Extract ordered parameter list from a method declaration.
+        Java parameters: void foo(int a, String b, int... varargs)
+        Returns a list of { name, type, defaultValue, isOptional } dicts.
+        """
+        params_node = node.child_by_field_name("parameters")
+        if not params_node:
+            return []
+
+        parameters = []
+        for param in params_node.children:
+            if param.type not in ("formal_parameter", "spread_parameter"):
+                continue
+
+            param_info = {
+                "name": "",
+                "type": None,
+                "defaultValue": None,  # Java has no default params
+                "isOptional": param.type == "spread_parameter",
+            }
+
+            for child in param.children:
+                if child.type == "identifier":
+                    param_info["name"] = self._get_node_text(child, source_bytes)
+                elif child.type in (
+                    "type_identifier", "generic_type", "array_type",
+                    "integral_type", "floating_point_type", "boolean_type",
+                    "void_type", "scoped_type_identifier",
+                ):
+                    param_info["type"] = self._get_node_text(child, source_bytes)
+                elif child.type == "variable_declarator":
+                    # Varargs case: type... name
+                    name_node = child.child_by_field_name("name")
+                    if name_node:
+                        param_info["name"] = self._get_node_text(name_node, source_bytes)
+
+            if param_info["name"]:
+                parameters.append(param_info)
+
+        return parameters
+
+    def _extract_class_heritage(self, node, source_bytes: bytes) -> list[str]:
+        """
+        Extract superclass and interfaces from a class/interface declaration.
+        Handles 'extends' and 'implements' clauses.
+        Returns list of parent class/interface names.
+        """
+        heritage = []
+        for child in node.children:
+            if child.type == "superclass":
+                # extends ClassName
+                for sub in child.children:
+                    if sub.type in ("type_identifier", "generic_type", "scoped_type_identifier"):
+                        name = self._get_node_text(sub, source_bytes)
+                        # For generic types like List<String>, extract base name
+                        if "<" in name:
+                            name = name.split("<")[0].strip()
+                        heritage.append(name)
+
+            elif child.type == "super_interfaces":
+                # implements InterfaceA, InterfaceB
+                for sub in child.children:
+                    if sub.type == "type_list":
+                        for type_node in sub.children:
+                            if type_node.type in (
+                                "type_identifier", "generic_type",
+                                "scoped_type_identifier",
+                            ):
+                                name = self._get_node_text(type_node, source_bytes)
+                                if "<" in name:
+                                    name = name.split("<")[0].strip()
+                                heritage.append(name)
+
+            elif child.type == "extends_interfaces":
+                # interface Foo extends Bar, Baz
+                for sub in child.children:
+                    if sub.type == "type_list":
+                        for type_node in sub.children:
+                            if type_node.type in (
+                                "type_identifier", "generic_type",
+                                "scoped_type_identifier",
+                            ):
+                                name = self._get_node_text(type_node, source_bytes)
+                                if "<" in name:
+                                    name = name.split("<")[0].strip()
+                                heritage.append(name)
+
+        return heritage
+
+    def _extract_class_accessors(
+        self, class_node, class_name: str, file_path: str, source_bytes: bytes
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Extract sub-resource accessor fields from a class body.
+        Pattern: public final UsersService users = new UsersService(this);
+        """
+        body = class_node.child_by_field_name("body")
+        if not body:
+            return
+
+        for member in body.children:
+            if member.type != "field_declaration":
+                continue
+
+            # Must be public
+            if not self._is_public(member, source_bytes):
+                continue
+
+            # Get the field type
+            field_type = None
+            for child in member.children:
+                if child.type in (
+                    "type_identifier", "generic_type",
+                    "scoped_type_identifier",
+                ):
+                    field_type = self._get_node_text(child, source_bytes)
+                    break
+
+            if not field_type:
+                continue
+
+            # Check for variable_declarator with a new expression
+            for child in member.children:
+                if child.type != "variable_declarator":
+                    continue
+
+                name_node = child.child_by_field_name("name")
+                value_node = child.child_by_field_name("value")
+
+                if not name_node or not value_node:
+                    continue
+
+                field_name = self._get_node_text(name_node, source_bytes)
+
+                # Check if value is an object_creation_expression (new ...)
+                if value_node.type != "object_creation_expression":
+                    continue
+
+                # Extract the instantiated class name
+                instantiated = field_type
+                if "<" in instantiated:
+                    instantiated = instantiated.split("<")[0].strip()
+                # For scoped types like com.example.Service, take last part
+                if "." in instantiated:
+                    instantiated = instantiated.split(".")[-1]
+
+                yield {
+                    "name": field_name,
+                    "type": "accessor",
+                    "filePath": file_path,
+                    "lineStart": member.start_point[0] + 1,
+                    "lineEnd": member.end_point[0] + 1,
+                    "signature": instantiated,
+                    "parentName": class_name,
+                    "isExported": True,
+                    "isSupportingType": False,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                }
+
     def _extract_class_members(
         self, class_node, class_name: str, file_path: str, source_bytes: bytes
     ) -> Iterator[CodeEntityDict]:
-        """Extract public methods, and constants from a class body."""
-        body = node = class_node.child_by_field_name("body")
+        """Extract public methods from a class body."""
+        body = class_node.child_by_field_name("body")
         if not body:
             return
 
@@ -123,37 +285,11 @@ class JavaExtractor(BaseExtractor):
                     "parentName": class_name,
                     "isExported": True,
                     "isSupportingType": False,
+                    "parameters": self._extract_parameters(member, source_bytes),
+                    "inheritanceChain": [],
                 }
 
-            elif member.type == "field_declaration":
-                # public static final String CONSTANT = "value"
-                if not self._is_public(member, source_bytes):
-                    continue
-
-                mod_text = ""
-                for child in member.children:
-                    if child.type == "modifiers":
-                        mod_text = self._get_node_text(child, source_bytes)
-                        break
-
-                # Only extract public static final fields (constants)
-                if "static" in mod_text and "final" in mod_text:
-                    for child in member.children:
-                        if child.type == "variable_declarator":
-                            name_node = child.child_by_field_name("name")
-                            if name_node:
-                                const_name = self._get_node_text(name_node, source_bytes)
-                                yield {
-                                    "name": const_name,
-                                    "type": "constant",
-                                    "filePath": file_path,
-                                    "lineStart": member.start_point[0] + 1,
-                                    "lineEnd": member.end_point[0] + 1,
-                                    "signature": const_name,
-                                    "parentName": class_name,
-                                    "isExported": True,
-                                    "isSupportingType": False,
-                                }
+            # Note: constants (public static final) are no longer extracted
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
         """Parse a Java file and yield all public code entities."""
@@ -186,6 +322,9 @@ class JavaExtractor(BaseExtractor):
             if self._has_internal_javadoc(node, source_bytes):
                 return
 
+            # Extract class inheritance (extends/implements)
+            heritage = self._extract_class_heritage(node, source_bytes)
+
             yield {
                 "name": name,
                 "type": "class",
@@ -196,10 +335,15 @@ class JavaExtractor(BaseExtractor):
                 "parentName": None,
                 "isExported": True,
                 "isSupportingType": False,
+                "parameters": [],
+                "inheritanceChain": heritage,
             }
 
             # Extract public methods from the class
             yield from self._extract_class_members(node, name, file_path, source_bytes)
+
+            # Extract sub-resource accessor fields
+            yield from self._extract_class_accessors(node, name, file_path, source_bytes)
 
         elif node.type == "interface_declaration":
             if not self._is_public(node, source_bytes):
@@ -218,6 +362,9 @@ class JavaExtractor(BaseExtractor):
             if self._has_internal_javadoc(node, source_bytes):
                 return
 
+            # Extract interface inheritance (extends)
+            heritage = self._extract_class_heritage(node, source_bytes)
+
             yield {
                 "name": name,
                 "type": "interface",
@@ -228,6 +375,8 @@ class JavaExtractor(BaseExtractor):
                 "parentName": None,
                 "isExported": True,
                 "isSupportingType": True,
+                "parameters": [],
+                "inheritanceChain": heritage,
             }
 
             # Extract interface method signatures
@@ -248,6 +397,8 @@ class JavaExtractor(BaseExtractor):
                                 "parentName": name,
                                 "isExported": True,
                                 "isSupportingType": True,
+                                "parameters": self._extract_parameters(member, source_bytes),
+                                "inheritanceChain": [],
                             }
 
         elif node.type == "enum_declaration":
@@ -277,4 +428,6 @@ class JavaExtractor(BaseExtractor):
                 "parentName": None,
                 "isExported": True,
                 "isSupportingType": True,
+                "parameters": [],
+                "inheritanceChain": [],
             }

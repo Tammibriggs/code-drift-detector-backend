@@ -8,7 +8,7 @@ from typing import Iterator
 import re
 
 # Defines what an extracted entity looks like before MongoDB insertion
-CodeEntityDict = dict  # { name, type, filePath, lineStart, lineEnd, signature, parentName, isExported, isSupportingType }
+CodeEntityDict = dict  # { name, type, filePath, lineStart, lineEnd, signature, parentName, isExported, isSupportingType, parameters, inheritanceChain }
 
 
 class BaseExtractor(ABC):
@@ -31,7 +31,8 @@ class BaseExtractor(ABC):
 
         Each dict must contain:
         - name (str): Entity name, e.g. "getUserSettings"
-        - type (str): One of "function", "method", "class", "interface", "type", "enum", "constant"
+        - type (str): One of "function", "method", "class", "interface", "type", "enum",
+                       "constant", "endpoint", "cli_command", "accessor"
         - filePath (str): Relative file path in the repo
         - lineStart (int | None): Starting line number (1-indexed)
         - lineEnd (int | None): Ending line number (1-indexed)
@@ -39,5 +40,7 @@ class BaseExtractor(ABC):
         - parentName (str | None): Parent class name if this is a method
         - isExported (bool): Whether explicitly exported
         - isSupportingType (bool): True for interfaces/types/enums (not flagged as undocumented)
+        - parameters (list[dict]): Ordered list of {name, type, defaultValue, isOptional}
+        - inheritanceChain (list[str]): Direct parent classes/interfaces
         """
         ...

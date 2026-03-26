@@ -1,6 +1,7 @@
 """
 TypeScript/JavaScript code entity extractor using Tree-sitter.
-Extracts exported functions, classes, methods, interfaces, types, enums, and constants.
+Extracts exported functions, classes, methods, interfaces, types, enums,
+accessor fields, parameters, and class inheritance.
 """
 
 from typing import Iterator
@@ -93,6 +94,185 @@ class TypeScriptExtractor(BaseExtractor):
             sig += f"{return_type}"
         return self._clean_signature(sig)
 
+    def _extract_parameters(self, node, source_bytes: bytes) -> list[dict]:
+        """
+        Extract ordered parameter list from a function/method/arrow-function node.
+        Returns a list of { name, type, defaultValue, isOptional } dicts.
+        """
+        params_node = None
+        for child in node.children:
+            if child.type == "formal_parameters":
+                params_node = child
+                break
+
+        if not params_node:
+            return []
+
+        parameters = []
+        for param in params_node.children:
+            # Skip parentheses and commas
+            if param.type not in (
+                "required_parameter", "optional_parameter",
+                "rest_parameter", "identifier",
+                # JS has simpler parameter nodes
+                "assignment_pattern",
+            ):
+                continue
+
+            param_info = {
+                "name": "",
+                "type": None,
+                "defaultValue": None,
+                "isOptional": param.type == "optional_parameter",
+            }
+
+            if param.type == "identifier":
+                # Plain JS parameter: function foo(x, y)
+                param_info["name"] = self._get_node_text(param, source_bytes)
+            elif param.type == "assignment_pattern":
+                # JS default parameter: function foo(x = 5)
+                left = param.child_by_field_name("left")
+                right = param.child_by_field_name("right")
+                if left:
+                    param_info["name"] = self._get_node_text(left, source_bytes)
+                if right:
+                    param_info["defaultValue"] = self._get_node_text(right, source_bytes)
+                param_info["isOptional"] = True
+            elif param.type == "rest_parameter":
+                # Rest parameter: ...args
+                for child in param.children:
+                    if child.type == "identifier":
+                        param_info["name"] = f"...{self._get_node_text(child, source_bytes)}"
+                    elif child.type == "type_annotation":
+                        type_text = self._get_node_text(child, source_bytes)
+                        # Remove the leading ": " from type annotation
+                        param_info["type"] = type_text.lstrip(": ").strip()
+                param_info["isOptional"] = True
+            else:
+                # required_parameter or optional_parameter — TS typed params
+                for child in param.children:
+                    if child.type == "identifier":
+                        param_info["name"] = self._get_node_text(child, source_bytes)
+                    elif child.type == "type_annotation":
+                        type_text = self._get_node_text(child, source_bytes)
+                        param_info["type"] = type_text.lstrip(": ").strip()
+                    elif child.type == "assignment_pattern":
+                        # Default value in typed param: param: string = "default"
+                        left = child.child_by_field_name("left")
+                        right = child.child_by_field_name("right")
+                        if left:
+                            param_info["name"] = self._get_node_text(left, source_bytes)
+                        if right:
+                            param_info["defaultValue"] = self._get_node_text(right, source_bytes)
+                        param_info["isOptional"] = True
+
+            if param_info["name"]:
+                parameters.append(param_info)
+
+        return parameters
+
+    def _extract_class_heritage(self, class_node, source_bytes: bytes) -> list[str]:
+        """
+        Extract inheritance chain from a class declaration.
+        Handles 'extends' and 'implements' clauses.
+        Returns list of parent class/interface names.
+        """
+        heritage = []
+        for child in class_node.children:
+            if child.type == "class_heritage":
+                for clause in child.children:
+                    # extends_clause or implements_clause
+                    if clause.type in ("extends_clause", "implements_clause"):
+                        for type_node in clause.children:
+                            # Skip the keyword itself ('extends', 'implements')
+                            if type_node.type in ("extends", "implements"):
+                                continue
+                            # Type identifiers, generic types, etc.
+                            if type_node.type in (
+                                "identifier", "type_identifier",
+                                "generic_type", "member_expression",
+                            ):
+                                name = self._get_node_text(type_node, source_bytes)
+                                # For generic types like Array<T>, extract just the base name
+                                if "<" in name:
+                                    name = name.split("<")[0].strip()
+                                # For member expressions like API.Base, keep as-is
+                                heritage.append(name)
+        return heritage
+
+    def _extract_class_accessors(
+        self, class_node, class_name: str, file_path: str, source_bytes: bytes
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Extract sub-resource accessor fields from a class body.
+        These are public fields that instantiate another class via 'new ClassName(...)'.
+        E.g.: kitchenSink: API.KitchenSink = new API.KitchenSink(this);
+        """
+        body = None
+        for child in class_node.children:
+            if child.type == "class_body":
+                body = child
+                break
+
+        if not body:
+            return
+
+        for member in body.children:
+            # Look for public_field_definition or field_definition
+            if member.type not in ("public_field_definition", "field_definition"):
+                continue
+
+            # Check if the field has a 'new' expression as its value
+            name_node = member.child_by_field_name("name")
+            value_node = member.child_by_field_name("value")
+
+            if not name_node or not value_node:
+                continue
+
+            field_name = self._get_node_text(name_node, source_bytes)
+
+            # Skip private/protected fields
+            is_private = False
+            for child in member.children:
+                if child.type in ("private", "protected", "accessibility_modifier"):
+                    modifier_text = self._get_node_text(child, source_bytes)
+                    if modifier_text in ("private", "protected"):
+                        is_private = True
+                        break
+            if is_private:
+                continue
+
+            # Check if value is a 'new' expression
+            if value_node.type != "new_expression":
+                continue
+
+            # Extract the class name being instantiated
+            instantiated_class = ""
+            for child in value_node.children:
+                if child.type in ("identifier", "type_identifier", "member_expression"):
+                    instantiated_class = self._get_node_text(child, source_bytes)
+                    # Strip namespace prefix for signature (API.KitchenSink -> KitchenSink)
+                    if "." in instantiated_class:
+                        instantiated_class = instantiated_class.split(".")[-1]
+                    break
+
+            if not instantiated_class:
+                continue
+
+            yield {
+                "name": field_name,
+                "type": "accessor",
+                "filePath": file_path,
+                "lineStart": member.start_point[0] + 1,
+                "lineEnd": member.end_point[0] + 1,
+                "signature": instantiated_class,
+                "parentName": class_name,
+                "isExported": True,
+                "isSupportingType": False,
+                "parameters": [],
+                "inheritanceChain": [],
+            }
+
     def _extract_class_methods(
         self, class_node, class_name: str, file_path: str, source_bytes: bytes
     ) -> Iterator[CodeEntityDict]:
@@ -153,6 +333,8 @@ class TypeScriptExtractor(BaseExtractor):
                 "parentName": class_name,
                 "isExported": True,  # Parent class is exported
                 "isSupportingType": False,
+                "parameters": self._extract_parameters(member, source_bytes),
+                "inheritanceChain": [],
             }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
@@ -195,10 +377,12 @@ class TypeScriptExtractor(BaseExtractor):
                         "parentName": None,
                         "isExported": True,
                         "isSupportingType": False,
+                        "parameters": self._extract_parameters(decl, source_bytes),
+                        "inheritanceChain": [],
                     }
 
                 elif decl.type == "lexical_declaration":
-                    # export const foo = () => { ... }  OR  export const MAX_RETRIES = 5
+                    # export const foo = () => { ... }
                     for var_decl in decl.children:
                         if var_decl.type != "variable_declarator":
                             continue
@@ -215,7 +399,7 @@ class TypeScriptExtractor(BaseExtractor):
                         if is_internal_name(name, language="typescript"):
                             continue
 
-                        # Determine if it's a function (arrow/function expr) or a constant
+                        # Only extract arrow functions / function expressions (skip constants)
                         is_function = value_node and value_node.type in (
                             "arrow_function", "function", "function_expression"
                         )
@@ -234,20 +418,10 @@ class TypeScriptExtractor(BaseExtractor):
                                 "parentName": None,
                                 "isExported": True,
                                 "isSupportingType": False,
+                                "parameters": self._extract_parameters(value_node, source_bytes),
+                                "inheritanceChain": [],
                             }
-                        else:
-                            # Exported constant (non-function)
-                            entity = {
-                                "name": name,
-                                "type": "constant",
-                                "filePath": file_path,
-                                "lineStart": var_decl.start_point[0] + 1,
-                                "lineEnd": var_decl.end_point[0] + 1,
-                                "signature": name,
-                                "parentName": None,
-                                "isExported": True,
-                                "isSupportingType": False,
-                            }
+                        # else: skip non-function constants (no longer extracted)
 
                         if entity:
                             yield entity
@@ -267,6 +441,9 @@ class TypeScriptExtractor(BaseExtractor):
                     if is_internal_name(name, language="typescript"):
                         continue
 
+                    # Extract class inheritance (extends/implements)
+                    heritage = self._extract_class_heritage(decl, source_bytes)
+
                     entity = {
                         "name": name,
                         "type": "class",
@@ -277,12 +454,17 @@ class TypeScriptExtractor(BaseExtractor):
                         "parentName": None,
                         "isExported": True,
                         "isSupportingType": False,
+                        "parameters": [],
+                        "inheritanceChain": heritage,
                     }
                     yield entity
                     entity = None  # Avoid double yield
 
                     # Extract public methods from the class
                     yield from self._extract_class_methods(decl, name, file_path, source_bytes)
+
+                    # Extract sub-resource accessor fields from the class
+                    yield from self._extract_class_accessors(decl, name, file_path, source_bytes)
                     continue
 
                 elif decl.type == "interface_declaration":
@@ -297,6 +479,9 @@ class TypeScriptExtractor(BaseExtractor):
                     if is_internal_name(name, language="typescript"):
                         continue
 
+                    # Interfaces can also extend other interfaces
+                    heritage = self._extract_class_heritage(decl, source_bytes)
+
                     entity = {
                         "name": name,
                         "type": "interface",
@@ -307,6 +492,8 @@ class TypeScriptExtractor(BaseExtractor):
                         "parentName": None,
                         "isExported": True,
                         "isSupportingType": True,
+                        "parameters": [],
+                        "inheritanceChain": heritage,
                     }
 
                 elif decl.type == "type_alias_declaration":
@@ -331,6 +518,8 @@ class TypeScriptExtractor(BaseExtractor):
                         "parentName": None,
                         "isExported": True,
                         "isSupportingType": True,
+                        "parameters": [],
+                        "inheritanceChain": [],
                     }
 
                 elif decl.type == "enum_declaration":
@@ -355,6 +544,8 @@ class TypeScriptExtractor(BaseExtractor):
                         "parentName": None,
                         "isExported": True,
                         "isSupportingType": True,
+                        "parameters": [],
+                        "inheritanceChain": [],
                     }
 
                 # Yield the entity if we created one (and didn't yield it already)

@@ -1,6 +1,7 @@
 """
 Ruby code entity extractor using Tree-sitter.
-Extracts classes, modules, public methods, and constants from Ruby source.
+Extracts classes, modules, public methods, parameters, class inheritance,
+and sub-resource accessor fields from Ruby source.
 """
 
 from typing import Iterator
@@ -69,11 +70,169 @@ class RubyExtractor(BaseExtractor):
         return False
 
     def _extract_method_params(self, node, source_bytes: bytes) -> str:
-        """Extract method parameters as a string."""
+        """Extract method parameters as a string for the signature."""
         params_node = node.child_by_field_name("parameters")
         if params_node:
             return self._clean_signature(self._get_node_text(params_node, source_bytes))
         return ""
+
+    def _extract_parameters(self, node, source_bytes: bytes) -> list[dict]:
+        """
+        Extract ordered parameter list from a method definition.
+        Ruby parameters: def foo(a, b = 5, *args, **opts, &block)
+        Returns a list of { name, type, defaultValue, isOptional } dicts.
+        """
+        params_node = node.child_by_field_name("parameters")
+        if not params_node:
+            return []
+
+        parameters = []
+        for param in params_node.children:
+            # Skip parentheses and commas
+            if param.type in (",", "(", ")"):
+                continue
+
+            param_info = {
+                "name": "",
+                "type": None,  # Ruby is untyped
+                "defaultValue": None,
+                "isOptional": False,
+            }
+
+            if param.type == "identifier":
+                # Plain parameter: def foo(x, y)
+                param_info["name"] = self._get_node_text(param, source_bytes)
+
+            elif param.type == "optional_parameter":
+                # Default parameter: def foo(x = 5)
+                for child in param.children:
+                    if child.type == "identifier":
+                        param_info["name"] = self._get_node_text(child, source_bytes)
+                    elif child.type not in ("=",):
+                        # The value part
+                        if not param_info["defaultValue"]:
+                            param_info["defaultValue"] = self._get_node_text(child, source_bytes)
+                param_info["isOptional"] = True
+
+            elif param.type == "splat_parameter":
+                # *args
+                for child in param.children:
+                    if child.type == "identifier":
+                        param_info["name"] = f"*{self._get_node_text(child, source_bytes)}"
+                param_info["isOptional"] = True
+
+            elif param.type == "hash_splat_parameter":
+                # **opts
+                for child in param.children:
+                    if child.type == "identifier":
+                        param_info["name"] = f"**{self._get_node_text(child, source_bytes)}"
+                param_info["isOptional"] = True
+
+            elif param.type == "block_parameter":
+                # &block
+                for child in param.children:
+                    if child.type == "identifier":
+                        param_info["name"] = f"&{self._get_node_text(child, source_bytes)}"
+                param_info["isOptional"] = True
+
+            elif param.type == "keyword_parameter":
+                # key: or key: default_value
+                for child in param.children:
+                    if child.type == "identifier":
+                        param_info["name"] = self._get_node_text(child, source_bytes)
+                    elif child.type not in (":", "identifier"):
+                        param_info["defaultValue"] = self._get_node_text(child, source_bytes)
+                        param_info["isOptional"] = True
+
+            if param_info["name"]:
+                parameters.append(param_info)
+
+        return parameters
+
+    def _extract_class_heritage(self, class_node, source_bytes: bytes) -> list[str]:
+        """
+        Extract superclass from a class definition.
+        Ruby: class Foo < Bar  →  ["Bar"]
+        """
+        heritage = []
+        for child in class_node.children:
+            if child.type == "superclass":
+                for sub in child.children:
+                    if sub.type in ("constant", "scope_resolution"):
+                        name = self._get_node_text(sub, source_bytes)
+                        heritage.append(name)
+        return heritage
+
+    def _extract_class_accessors(
+        self, body_node, class_name: str, file_path: str, source_bytes: bytes
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Extract sub-resource accessor fields from initialize method.
+        Pattern: @users = Users.new(self)  →  accessor field
+        Also detects attr_reader/attr_accessor for instance variable fields.
+        """
+        if not body_node:
+            return
+
+        # Find the initialize method
+        for child in body_node.children:
+            if child.type == "method":
+                name_node = child.child_by_field_name("name")
+                if not name_node:
+                    continue
+                if self._get_node_text(name_node, source_bytes) != "initialize":
+                    continue
+
+                init_body = child.child_by_field_name("body")
+                if not init_body:
+                    continue
+
+                for stmt in init_body.children:
+                    if stmt.type != "assignment":
+                        continue
+
+                    left = stmt.child_by_field_name("left")
+                    right = stmt.child_by_field_name("right")
+
+                    if not left or not right:
+                        continue
+
+                    # Left side must be @instance_var
+                    left_text = self._get_node_text(left, source_bytes)
+                    if not left_text.startswith("@") or left_text.startswith("@@"):
+                        continue
+                    field_name = left_text[1:]  # Strip "@"
+
+                    # Right side must be a call (ClassName.new(...))
+                    if right.type != "call":
+                        continue
+
+                    # Check for .new call
+                    right_text = self._get_node_text(right, source_bytes)
+                    if ".new" not in right_text:
+                        continue
+
+                    # Extract the class name (part before .new)
+                    class_part = right_text.split(".new")[0].strip()
+
+                    # Must be PascalCase (a class name)
+                    base = class_part.split("::")[-1] if "::" in class_part else class_part
+                    if not base or not base[0].isupper():
+                        continue
+
+                    yield {
+                        "name": field_name,
+                        "type": "accessor",
+                        "filePath": file_path,
+                        "lineStart": stmt.start_point[0] + 1,
+                        "lineEnd": stmt.end_point[0] + 1,
+                        "signature": base,
+                        "parentName": class_name,
+                        "isExported": True,
+                        "isSupportingType": False,
+                        "parameters": [],
+                        "inheritanceChain": [],
+                    }
 
     def _extract_methods(
         self, body_node, parent_name: str, file_path: str, source_bytes: bytes
@@ -112,6 +271,8 @@ class RubyExtractor(BaseExtractor):
                     "parentName": parent_name,
                     "isExported": True,
                     "isSupportingType": False,
+                    "parameters": self._extract_parameters(child, source_bytes),
+                    "inheritanceChain": [],
                 }
 
             elif child.type == "singleton_method":
@@ -141,6 +302,8 @@ class RubyExtractor(BaseExtractor):
                     "parentName": parent_name,
                     "isExported": True,
                     "isSupportingType": False,
+                    "parameters": self._extract_parameters(child, source_bytes),
+                    "inheritanceChain": [],
                 }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
@@ -166,6 +329,9 @@ class RubyExtractor(BaseExtractor):
                 # Build fully qualified name if nested
                 fq_name = f"{parent_name}::{class_name}" if parent_name else class_name
 
+                # Extract class inheritance (class Foo < Bar)
+                heritage = self._extract_class_heritage(child, source_bytes)
+
                 yield {
                     "name": class_name,
                     "type": "class",
@@ -176,12 +342,16 @@ class RubyExtractor(BaseExtractor):
                     "parentName": parent_name,
                     "isExported": True,
                     "isSupportingType": False,
+                    "parameters": [],
+                    "inheritanceChain": heritage,
                 }
 
                 # Extract methods from class body
                 body = child.child_by_field_name("body")
                 if body:
                     yield from self._extract_methods(body, fq_name, file_path, source_bytes)
+                    # Extract accessor fields from initialize method
+                    yield from self._extract_class_accessors(body, fq_name, file_path, source_bytes)
                     # Recurse for nested classes/modules
                     yield from self._extract_from_body(body, file_path, source_bytes, fq_name)
 
@@ -203,6 +373,8 @@ class RubyExtractor(BaseExtractor):
                     "parentName": parent_name,
                     "isExported": True,
                     "isSupportingType": False,
+                    "parameters": [],
+                    "inheritanceChain": [],
                 }
 
                 # Extract methods and recurse
@@ -211,22 +383,7 @@ class RubyExtractor(BaseExtractor):
                     yield from self._extract_methods(body, fq_name, file_path, source_bytes)
                     yield from self._extract_from_body(body, file_path, source_bytes, fq_name)
 
-            elif child.type == "assignment":
-                # CONSTANT = "value" — Ruby constants start with uppercase
-                left = child.child_by_field_name("left")
-                if left and left.type == "constant":
-                    const_name = self._get_node_text(left, source_bytes)
-                    yield {
-                        "name": const_name,
-                        "type": "constant",
-                        "filePath": file_path,
-                        "lineStart": child.start_point[0] + 1,
-                        "lineEnd": child.end_point[0] + 1,
-                        "signature": const_name,
-                        "parentName": parent_name,
-                        "isExported": True,
-                        "isSupportingType": False,
-                    }
+            # Note: constant extraction removed (no longer using "constant" type)
 
             elif child.type == "method" and parent_name is None:
                 # Top-level method (like a module function)
@@ -251,4 +408,6 @@ class RubyExtractor(BaseExtractor):
                     "parentName": None,
                     "isExported": True,
                     "isSupportingType": False,
+                    "parameters": self._extract_parameters(child, source_bytes),
+                    "inheritanceChain": [],
                 }
