@@ -7,8 +7,10 @@ wheels/
 *.egg-info
 extract-test*.py
 freeapi-nodesdk-main
-local_scan_results.json
+code_entities.json
+doc_references.json
 RecoDoc-split.pdf
+resolution_report.txt
 
 # Virtual environments
 .venv

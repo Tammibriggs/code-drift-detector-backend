@@ -7,10 +7,13 @@ requires-python = ">=3.11,<3.13"
 dependencies = [
     "ahocorasick-rs>=1.0.3",
     "fastapi>=0.135.1",
+    "google-genai>=1.68.0",
+    "httpx>=0.28.1",
     "motor>=3.7.1",
     "pydantic-settings>=2.13.1",
     "pygithub>=2.8.1",
     "python-dotenv>=1.2.2",
+    "rapidfuzz>=3.14.3",
     "rich>=14.3.3",
     "tree-sitter>=0.21,<0.22",
     "tree-sitter-languages>=1.10.2",

@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     github_app_id: str = Field(..., alias="GITHUB_APP_ID")
     github_private_key: str = Field(..., alias="GITHUB_PRIVATE_KEY")
 
+    # LLM config
+    gemini_api_key: str | None = Field(default=None, alias="GEMINI_API_KEY")
+
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",
