@@ -2,7 +2,7 @@
 Documentation reference extractor.
 Parses Markdown files and extracts code-like terms as DocReference skeletons.
 Handles inline backtick terms, fenced code blocks (with AST for typed blocks),
-endpoint patterns, and CLI patterns.
+and endpoint patterns.
 """
 
 import re
@@ -31,9 +31,9 @@ ENDPOINT_RE = re.compile(
 # Path-only patterns in backticks: `/api/v1/users`, `/users/:id`
 PATH_RE = re.compile(r"^/[a-zA-Z0-9_/:.\-{}*]+$")
 
-# CLI command patterns: `$ command --flag`, `npx my-cli build`, `--flag`
-CLI_DOLLAR_RE = re.compile(r"^\$\s+(.+)$", re.MULTILINE)
-CLI_FLAG_RE = re.compile(r"(?<!\w)(--?[a-zA-Z][a-zA-Z0-9\-]*)")
+# # CLI command patterns: `$ command --flag`, `npx my-cli build`, `--flag`
+# CLI_DOLLAR_RE = re.compile(r"^\$\s+(.+)$", re.MULTILINE)
+# CLI_FLAG_RE = re.compile(r"(?<!\w)(--?[a-zA-Z][a-zA-Z0-9\-]*)")
 
 # Markdown heading pattern (ATX style: # Heading, ## Heading, etc.)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
@@ -90,6 +90,13 @@ def _get_surrounding_text(content: str, start_idx: int, end_idx: int) -> str:
     ctx_end = min(len(content), end_idx + SURROUNDING_TEXT_RADIUS)
     return content[ctx_start:ctx_end].strip()
 
+def _is_cli_like(term: str) -> bool:
+    lower = term.strip().lower()
+    cli_prefixes = ("npx ", "npm ", "yarn ", "pnpm ", "supabase ", "git ", "docker ", "kubectl ", "aws ", "gcloud ")
+    if lower.startswith(cli_prefixes): return True
+    if " --" in lower or " -" in lower: return True 
+    return False
+
 def _is_noise_term(term: str) -> bool:
     lower = term.strip().lower()
     if lower in NOISE_TERMS: return True
@@ -97,6 +104,7 @@ def _is_noise_term(term: str) -> bool:
     if VERSION_RE.match(term): return True
     if len(term.strip()) < MIN_TERM_LENGTH: return True
     if term.strip().replace(".", "").replace("-", "").isdigit(): return True
+    if _is_cli_like(term): return True
     return False
 
 def _get_line_number(content: str, char_offset: int) -> int:
@@ -331,9 +339,9 @@ def _extract_code_block_with_ast(
             sub_stack.extend(child.children)
 
     yield from _walk_iterative(root)
-    # Extract CLI from body
-    seen_cli = set()
-    yield from _extract_cli_from_code_block(code_body, line_offset, section_heading, surrounding_text, seen_cli)
+    # # Extract CLI from body
+    # seen_cli = set()
+    # yield from _extract_cli_from_code_block(code_body, line_offset, section_heading, surrounding_text, seen_cli)
 
 
 # ==================== Regex-based code block extraction (fallback) ====================
@@ -373,27 +381,27 @@ def _extract_code_block_with_regex(
         for ref in _emit_term_chain(term, term_line, section_heading, surrounding_text, "code_block", seen):
             yield ref
 
-    yield from _extract_cli_from_code_block(code_body, line_offset, section_heading, surrounding_text, seen)
+    # yield from _extract_cli_from_code_block(code_body, line_offset, section_heading, surrounding_text, seen)
 
 
-def _extract_cli_from_code_block(
-    code_body: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, seen: set
-) -> Iterator[DocRefDict]:
-    for match in CLI_DOLLAR_RE.finditer(code_body):
-        command = match.group(1).strip()
-        term_line = line_offset + code_body[:match.start()].count("\n")
-        ref = _emit_base(command, term_line, section_heading, surrounding_text, "cli_command", seen)
-        if ref:
-            ref["probableKind"] = "cli_command"
-            yield ref
-
-    for match in CLI_FLAG_RE.finditer(code_body):
-        flag = match.group(1)
-        term_line = line_offset + code_body[:match.start()].count("\n")
-        ref = _emit_base(flag, term_line, section_heading, surrounding_text, "cli_command", seen)
-        if ref:
-            ref["probableKind"] = "cli_command"
-            yield ref
+# def _extract_cli_from_code_block(
+#     code_body: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, seen: set
+# ) -> Iterator[DocRefDict]:
+#     for match in CLI_DOLLAR_RE.finditer(code_body):
+#         command = match.group(1).strip()
+#         term_line = line_offset + code_body[:match.start()].count("\n")
+#         ref = _emit_base(command, term_line, section_heading, surrounding_text, "cli_command", seen)
+#         if ref:
+#             ref["probableKind"] = "cli_command"
+#             yield ref
+# 
+#     for match in CLI_FLAG_RE.finditer(code_body):
+#         flag = match.group(1)
+#         term_line = line_offset + code_body[:match.start()].count("\n")
+#         ref = _emit_base(flag, term_line, section_heading, surrounding_text, "cli_command", seen)
+#         if ref:
+#             ref["probableKind"] = "cli_command"
+#             yield ref
 
 
 # ==================== Main extraction function ====================
@@ -438,25 +446,25 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                 all_refs.append(ref)
             continue
 
-        if CLI_FLAG_RE.match(term):
-            ref = _emit_base(term, line, section_heading, surrounding, "cli_command", seen_terms)
-            if ref:
-                ref["probableKind"] = "cli_command"
-                all_refs.append(ref)
-            continue
+        # if CLI_FLAG_RE.match(term):
+        #     ref = _emit_base(term, line, section_heading, surrounding, "cli_command", seen_terms)
+        #     if ref:
+        #         ref["probableKind"] = "cli_command"
+        #         all_refs.append(ref)
+        #     continue
 
         # General code term - use chain splitter
         for ref in _emit_term_chain(term, line, section_heading, surrounding, "inline_code", seen_terms):
             all_refs.append(ref)
 
-    # 4. Extract CLI $ commands (outside of backticks)
-    for match in CLI_DOLLAR_RE.finditer(content):
-        command = match.group(1).strip()
-        line = _get_line_number(content, match.start())
-        ref = _emit_base(command, line, _find_current_heading(content, match.start()), _get_surrounding_text(content, match.start(), match.end()), "cli_command", seen_terms)
-        if ref:
-            ref["probableKind"] = "cli_command"
-            all_refs.append(ref)
+    # # 4. Extract CLI $ commands (outside of backticks)
+    # for match in CLI_DOLLAR_RE.finditer(content):
+    #     command = match.group(1).strip()
+    #     line = _get_line_number(content, match.start())
+    #     ref = _emit_base(command, line, _find_current_heading(content, match.start()), _get_surrounding_text(content, match.start(), match.end()), "cli_command", seen_terms)
+    #     if ref:
+    #         ref["probableKind"] = "cli_command"
+    #         all_refs.append(ref)
 
     # ==================== Variable Resolution & Context Pass ====================
     # Build maps for local and global context

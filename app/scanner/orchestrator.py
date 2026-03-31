@@ -15,6 +15,7 @@ from app.extraction.python_extractor import PythonExtractor
 from app.extraction.go_extractor import GoExtractor
 from app.extraction.java_extractor import JavaExtractor
 from app.extraction.ruby_extractor import RubyExtractor
+from app.extraction.cli_extractor import CLIExtractor
 
 
 # All available extractors — add more in later phases
@@ -24,6 +25,7 @@ EXTRACTORS = [
     GoExtractor(),
     JavaExtractor(),
     RubyExtractor(),
+    # CLIExtractor(),  # Runs after language extractors to detect CLI frameworks
 ]
 
 # In-memory scan job storage (for SSE progress reporting)
@@ -114,7 +116,7 @@ async def run_scan(
                         except Exception as e:
                             print(f"[Scan] Error extracting from {file_path}: {e}")
                             continue
-                        break  # Only use the first matching extractor per file
+                        # Don't break — allow CLI extractor to also process the file
 
             # Upsert entities into MongoDB
             if entities_for_repo:

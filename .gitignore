@@ -9,7 +9,14 @@ extract-test*.py
 freeapi-nodesdk-main
 code_entities.json
 doc_references.json
+extracted_entities.json
+extracted_doc_refs.json
+resolution_results.json
+pipeline_report.txt
+evaluation_report.txt
 RecoDoc-split.pdf
+evaluate.py
+run_pipeline.py
 resolution_report.txt
 
 # Virtual environments
