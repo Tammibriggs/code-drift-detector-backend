@@ -1,9 +1,17 @@
 """
-Scan Orchestrator — coordinates code entity extraction across repositories.
-Fetches repo files via PyGithub, runs extractors, and upserts CodeEntities into MongoDB.
+Scan Orchestrator — coordinates the full first-scan pipeline.
+Phases:
+  1. Code Entity Indexing — extracts entities from source repos via Tree-sitter
+  2. Doc Page Fetching — fetches and upserts documentation markdown files
+  3. Doc Reference Extraction — extracts code-like terms from each doc page
+  4. Reconciliation — resolves doc refs against code entities using the filter pipeline
+  5. DocReference Upsert — writes resolved links, drifts, and stale flags to MongoDB
+  6. Health Score — computes coverage, freshness, drift penalties; writes to Project
 """
 
 import asyncio
+import hashlib
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -16,20 +24,29 @@ from app.extraction.go_extractor import GoExtractor
 from app.extraction.java_extractor import JavaExtractor
 from app.extraction.ruby_extractor import RubyExtractor
 from app.extraction.cli_extractor import CLIExtractor
+from app.doc_extraction.extractor import extract_doc_references
+from app.reconciliation.resolver import resolve_doc_references
+from app.reconciliation.coverage_analyzer import analyze_coverage
+from app.reconciliation.health_score import compute_health_score
 
 
-# All available extractors — add more in later phases
+# All available extractors
 EXTRACTORS = [
     TypeScriptExtractor(),
     PythonExtractor(),
     GoExtractor(),
     JavaExtractor(),
     RubyExtractor(),
-    # CLIExtractor(),  # Runs after language extractors to detect CLI frameworks
+    CLIExtractor(),
 ]
 
+# File extensions considered as documentation files
+DOC_EXTENSIONS = (".md", ".mdx")
+
+# Heading pattern to extract title from markdown
+HEADING_RE = re.compile(r"^#{1,2}\s+(.+)$", re.MULTILINE)
+
 # In-memory scan job storage (for SSE progress reporting)
-# In production, this would be Redis or a DB-backed queue
 scan_jobs: dict[str, dict[str, Any]] = {}
 
 
@@ -45,6 +62,51 @@ def create_scan_job() -> str:
     return job_id
 
 
+def _extract_title(content: str) -> str:
+    """Extract the first heading from markdown content as the page title."""
+    match = HEADING_RE.search(content)
+    return match.group(1).strip() if match else ""
+
+
+def _extract_headings(content: str) -> list[str]:
+    """Extract all headings from markdown content."""
+    return [m.group(1).strip() for m in HEADING_RE.finditer(content)]
+
+
+def _content_hash(content: str) -> str:
+    """Compute an MD5 hash of the content for change detection."""
+    return hashlib.md5(content.encode("utf-8")).hexdigest()
+
+
+def _detect_language(repo_name: str, file_paths: list[str]) -> str | None:
+    """
+    Detect the primary language of a code repo based on file extensions.
+    Returns a language string for stdlib filtering.
+    """
+    ext_counts: dict[str, int] = {}
+    for fp in file_paths:
+        if "." in fp:
+            ext = fp.rsplit(".", 1)[-1].lower()
+            ext_counts[ext] = ext_counts.get(ext, 0) + 1
+
+    # Map extensions to language names
+    ext_to_lang = {
+        "ts": "typescript", "tsx": "typescript", "js": "javascript", "jsx": "javascript",
+        "py": "python", "go": "go", "java": "java", "rb": "ruby",
+        "rs": "rust", "kt": "kotlin",
+    }
+
+    best_lang = None
+    best_count = 0
+    for ext, count in ext_counts.items():
+        lang = ext_to_lang.get(ext)
+        if lang and count > best_count:
+            best_count = count
+            best_lang = lang
+
+    return best_lang
+
+
 async def run_scan(
     job_id: str,
     installation_id: int,
@@ -52,50 +114,53 @@ async def run_scan(
     mappings: list[dict],
 ) -> None:
     """
-    Execute the full code entity extraction scan for all repo mappings.
+    Execute the full first-scan pipeline for all repo mappings.
 
-    This runs as a background task. Progress is reported via scan_jobs dict,
+    Runs as a background task. Progress is reported via scan_jobs dict,
     which the SSE endpoint reads from.
 
     Args:
         job_id: Unique scan job identifier.
         installation_id: GitHub App installation ID.
         project_id: MongoDB Project ID.
-        mappings: List of { codeRepoFullName, docsRepoFullName, watchedPaths, repositoryId }.
+        mappings: List of dicts from MappingPayload.model_dump().
     """
     job = scan_jobs[job_id]
     db = get_db()
 
     try:
+        # ============================================================
+        # PHASE 1: Code Entity Indexing (progress 5% – 50%)
+        # ============================================================
         job["status"] = "indexing_code"
         job["progress"] = 5
 
-        # Authenticate with GitHub
         github_client = get_github_client(installation_id)
         total_entities = 0
         total_mappings = len(mappings)
+        all_code_file_paths: list[str] = []
 
         for idx, mapping in enumerate(mappings):
             repo_full_name = mapping["codeRepoFullName"]
             repository_id = mapping["repositoryId"]
 
-            # Calculate progress per mapping (5% to 80% is the indexing range)
-            base_progress = 5 + int((idx / total_mappings) * 75)
+            # Progress: 5% – 50% across all mappings
+            base_progress = 5 + int((idx / total_mappings) * 45)
             job["progress"] = base_progress
 
-            # Fetch ALL files from the repo root — no watchedPaths filtering.
-            # watchedPaths are only used later for webhook event filtering,
-            # not for the initial scan.
+            # Fetch ALL files from the repo root
             try:
                 all_files = await asyncio.to_thread(
                     get_repo_files,
                     github_client,
                     repo_full_name,
-                    path="",  # Start from repo root
+                    path="",
                 )
             except Exception as e:
                 print(f"[Scan] Error fetching files from {repo_full_name}: {e}")
                 continue
+
+            all_code_file_paths.extend(f["path"] for f in all_files)
 
             # Run extractors on each file
             entities_for_repo = []
@@ -116,33 +181,262 @@ async def run_scan(
                         except Exception as e:
                             print(f"[Scan] Error extracting from {file_path}: {e}")
                             continue
-                        # Don't break — allow CLI extractor to also process the file
 
-            # Upsert entities into MongoDB
+            # Upsert entities into MongoDB (full re-index)
             if entities_for_repo:
-                # Delete old entities for this repo first (full re-index)
                 await db.codeentities.delete_many({
                     "repositoryId": ObjectId(repository_id),
                     "projectId": ObjectId(project_id),
                 })
-
-                # Insert all new entities
                 await db.codeentities.insert_many(entities_for_repo)
                 total_entities += len(entities_for_repo)
 
             print(f"[Scan] Indexed {len(entities_for_repo)} entities from {repo_full_name}")
 
-        # Mark complete
+        # Detect the primary language from analyzed source files
+        detected_language = _detect_language("", all_code_file_paths)
+
+        # ============================================================
+        # PHASE 2: Doc Page Fetching & Upsert (progress 50% – 65%)
+        # ============================================================
+        job["status"] = "extracting_docs"
+        job["progress"] = 50
+
+        all_doc_pages = []  # (page_id, text_content, docs_repo_id)
+
+        for mapping in mappings:
+            target_configs = mapping.get("targetConfigs", [])
+
+            for tc in target_configs:
+                docs_repo_name = tc.get("docsRepoFullName")
+                docs_repo_id = tc.get("docsRepoId")
+
+                if not docs_repo_name or not docs_repo_id:
+                    continue
+
+                # Fetch documentation files
+                try:
+                    docs_files = await asyncio.to_thread(
+                        get_repo_files,
+                        github_client,
+                        docs_repo_name,
+                        path="",
+                    )
+                except Exception as e:
+                    print(f"[Scan] Error fetching docs from {docs_repo_name}: {e}")
+                    continue
+
+                # Filter to markdown files only
+                md_files = [
+                    f for f in docs_files
+                    if f["path"].endswith(DOC_EXTENSIONS)
+                ]
+
+                for md_file in md_files:
+                    text_content = md_file["content_bytes"].decode("utf-8", errors="replace")
+                    content_hash = _content_hash(text_content)
+                    title = _extract_title(text_content)
+                    headings = _extract_headings(text_content)
+
+                    # Upsert the DocPage (update if path+repo match, insert if new)
+                    result = await db.docpages.find_one_and_update(
+                        {
+                            "docsRepoId": ObjectId(docs_repo_id),
+                            "path": md_file["path"],
+                        },
+                        {
+                            "$set": {
+                                "projectId": ObjectId(project_id),
+                                "docsRepoId": ObjectId(docs_repo_id),
+                                "path": md_file["path"],
+                                "title": title,
+                                "contentHash": content_hash,
+                                "textContent": text_content,
+                                "headings": headings,
+                                "lastSyncedAt": datetime.now(timezone.utc),
+                            },
+                            "$setOnInsert": {
+                                "createdAt": datetime.now(timezone.utc),
+                            },
+                        },
+                        upsert=True,
+                        return_document=True,
+                    )
+
+                    all_doc_pages.append({
+                        "pageId": str(result["_id"]),
+                        "textContent": text_content,
+                        "docsRepoId": docs_repo_id,
+                        "path": md_file["path"],
+                    })
+
+                print(f"[Scan] Upserted {len(md_files)} doc pages from {docs_repo_name}")
+
+        job["progress"] = 65
+
+        # ============================================================
+        # PHASE 3: Doc Reference Extraction (progress 65% – 75%)
+        # ============================================================
+        job["progress"] = 65
+
+        all_doc_refs = []
+
+        for page_info in all_doc_pages:
+            page_id = page_info["pageId"]
+            text_content = page_info["textContent"]
+
+            # Extract code-like terms from the markdown content
+            refs = list(extract_doc_references(text_content, primary_language=detected_language))
+
+            # Attach page and project IDs to each ref
+            for ref in refs:
+                ref["docPageId"] = page_id
+                ref["projectId"] = project_id
+
+            all_doc_refs.extend(refs)
+
+        print(f"[Scan] Extracted {len(all_doc_refs)} doc references from {len(all_doc_pages)} pages")
+        job["progress"] = 75
+
+        # ============================================================
+        # PHASE 4: Reconciliation (progress 75% – 90%)
+        # ============================================================
+        job["status"] = "reconciling"
+        job["progress"] = 75
+
+        # Fetch all code entities for this project from MongoDB
+        entities_cursor = db.codeentities.find({"projectId": ObjectId(project_id)})
+        all_entities = await entities_cursor.to_list(length=None)
+
+        # Convert ObjectIds to strings for the resolver
+        for e in all_entities:
+            e["_id"] = str(e["_id"])
+
+        # Run the full reconciliation pipeline
+        resolved_links = await resolve_doc_references(
+            all_doc_refs,
+            all_entities,
+            language=detected_language,
+            use_llm_fallback=True,
+        )
+
+        print(f"[Scan] Reconciliation complete: {sum(1 for r in resolved_links if r.resolved_entity_id)} / {len(resolved_links)} resolved")
+        job["progress"] = 90
+
+        # ============================================================
+        # PHASE 5: DocReference Upsert (progress 90% – 95%)
+        # ============================================================
+        job["progress"] = 90
+
+        # Delete old auto-extracted doc references for this project
+        await db.docreferences.delete_many({
+            "projectId": ObjectId(project_id),
+            "creationMethod": "auto_extracted",
+        })
+
+        # Build DocReference documents for MongoDB insertion
+        doc_ref_docs = []
+        for i, link in enumerate(resolved_links):
+            if i >= len(all_doc_refs):
+                break
+
+            original_ref = all_doc_refs[i]
+            doc_ref_docs.append({
+                "docPageId": ObjectId(original_ref["docPageId"]),
+                "projectId": ObjectId(project_id),
+                "rawText": link.doc_ref_raw_text,
+                "extractionSource": original_ref.get("extractionSource", "inline_code"),
+                "sectionHeading": original_ref.get("sectionHeading"),
+                "lineStart": original_ref.get("lineStart"),
+                "lineEnd": original_ref.get("lineEnd"),
+                "probableKind": original_ref.get("probableKind"),
+                "parent": None,  # Parent linking handled at query time
+                "context": original_ref.get("context", {"immediate": [], "local": [], "global": []}),
+                "variableName": original_ref.get("variableName"),
+                "firstSegment": original_ref.get("firstSegment"),
+                "surroundingText": original_ref.get("surroundingText"),
+                "resolvedEntityId": ObjectId(link.resolved_entity_id) if link.resolved_entity_id else None,
+                "isStale": link.is_stale,
+                "drifts": link.drifts,
+                "creationMethod": "auto_extracted",
+                "linkageReason": link.linkage_reason,
+                "lastResolvedAt": datetime.now(timezone.utc),
+                "createdAt": datetime.now(timezone.utc),
+                "updatedAt": datetime.now(timezone.utc),
+            })
+
+        if doc_ref_docs:
+            await db.docreferences.insert_many(doc_ref_docs)
+
+        print(f"[Scan] Upserted {len(doc_ref_docs)} doc references")
+        job["progress"] = 95
+
+        # ============================================================
+        # PHASE 6: Coverage & Health Score (progress 95% – 100%)
+        # ============================================================
+        job["progress"] = 95
+
+        # Run coverage analysis
+        coverage_report = analyze_coverage(resolved_links, all_doc_refs, all_entities)
+
+        # Count drifts across all resolved links
+        total_drifts = sum(len(link.drifts) for link in resolved_links)
+
+        # Compute orphan pages (doc pages with zero resolved references)
+        pages_with_refs = set()
+        for i, link in enumerate(resolved_links):
+            if link.resolved_entity_id and i < len(all_doc_refs):
+                pages_with_refs.add(all_doc_refs[i].get("docPageId"))
+        orphan_page_count = len(all_doc_pages) - len(pages_with_refs)
+
+        # Compute health score
+        health_result = compute_health_score(
+            coverage_report,
+            drift_count=total_drifts,
+            orphan_page_count=max(0, orphan_page_count),
+        )
+
+        # Write health score to Project document
+        await db.projects.update_one(
+            {"_id": ObjectId(project_id)},
+            {
+                "$set": {
+                    "healthScore": {
+                        "score": health_result.score,
+                        "grade": health_result.grade,
+                        "coveragePercent": health_result.coverage_percent,
+                        "staleCount": health_result.stale_count,
+                        "driftCount": health_result.drift_count,
+                        "lastComputedAt": datetime.now(timezone.utc),
+                    },
+                },
+            },
+        )
+
+        print(f"[Scan] Health Score: {health_result.score} ({health_result.grade}) — Coverage: {health_result.coverage_percent}%")
+
+        # ============================================================
+        # Complete — send final results via SSE
+        # ============================================================
         job["status"] = "complete"
         job["progress"] = 100
         job["results"] = {
             "totalEntities": total_entities,
+            "totalDocPages": len(all_doc_pages),
+            "totalDocRefs": len(all_doc_refs),
+            "resolvedCount": coverage_report.resolved_count,
+            "staleCount": coverage_report.obsolete_count,
+            "driftCount": total_drifts,
+            "coveragePercent": coverage_report.coverage_percent,
+            "healthScore": health_result.score,
+            "healthGrade": health_result.grade,
             "mappingsProcessed": total_mappings,
         }
 
-        print(f"[Scan] Job {job_id} complete. Total entities indexed: {total_entities}")
+        print(f"[Scan] Job {job_id} complete. Entities: {total_entities}, DocRefs: {len(all_doc_refs)}, Score: {health_result.score}")
 
     except Exception as e:
         job["status"] = "error"
         job["error"] = str(e)
         print(f"[Scan] Job {job_id} failed: {e}")
+
