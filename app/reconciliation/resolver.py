@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from app.reconciliation.candidate_finder import CandidateFinder, Candidate
 from app.reconciliation.filters.external_ref import filter_external_references
 from app.reconciliation.filters.context import filter_by_context
-from app.reconciliation.filters.abstract_type import filter_by_abstract_type
+from app.reconciliation.filters.concrete_type import filter_by_concrete_type
 from app.reconciliation.filters.llm_fallback import llm_disambiguate_async, llm_check_stdlib_async
 from app.reconciliation.filters.strict import filter_strict
 from app.reconciliation.drift_detector import detect_drifts
@@ -27,12 +27,13 @@ class ResolvedLink:
     linkage_reason: str         # Human-readable explanation of why this link was made
     drifts: list[dict]          # Detected drifts (post-reconciliation)
     is_stale: bool              # Whether the reference is stale (no match found)
+    is_llm_stdlib: bool = False # Track missed stdlibs caught by the LLM
 
 
 async def resolve_doc_references(
     doc_refs: list[dict],
     entities: list[dict],
-    language: str | None = None,
+    languages: set[str] | None = None,
     use_llm_fallback: bool = True,
 ) -> list[ResolvedLink]:
     """
@@ -50,7 +51,7 @@ async def resolve_doc_references(
     Args:
         doc_refs: list of DocRefDict objects from the doc extractor
         entities: list of CodeEntity dicts from MongoDB (for the target repo)
-        language: primary language of the code repo (for stdlib filtering)
+        languages: set of languages present in the code repos (for scoped stdlib filtering)
         use_llm_fallback: whether to use LLM for disambiguation (default True)
 
     Returns:
@@ -72,6 +73,7 @@ async def resolve_doc_references(
         probable_kind = ref.get("probableKind")
         surrounding = ref.get("surroundingText")
         section = ref.get("sectionHeading")
+        first_segment = ref.get("firstSegment")
 
         # --- Step 1: Find candidates ---
         candidates = finder.find_candidates(raw_text)
@@ -82,7 +84,7 @@ async def resolve_doc_references(
 
         # --- Step 2: Filter 1 — External Reference ---
         filtered = filter_external_references(
-            candidates, raw_text, probable_kind, surrounding, language
+            candidates, raw_text, probable_kind, surrounding, languages, first_segment
         )
 
         if filtered is None:
@@ -95,22 +97,22 @@ async def resolve_doc_references(
         candidates = filtered
 
         # --- Step 3: Filter 2 — Context ---
-        candidates = filter_by_context(
+        candidates, context_activated = filter_by_context(
             candidates, ref, doc_refs_by_id, all_entities_map
         )
 
         # --- Step 4: Filter 3 — Abstract Type ---
-        candidates = filter_by_abstract_type(candidates, all_entities_map)
+        # candidates = filter_by_concrete_type(candidates, all_entities_map)
 
         # --- Step 5: LLM Fallback ---
         # Only invoked when multiple candidates remain and filters couldn't decide
         llm_winner = None
         if use_llm_fallback and len(candidates) >= 2:
             # First check if it's a standard library reference that escaped Filter 1
-            is_stdlib = await llm_check_stdlib_async(raw_text, surrounding, language)
+            is_stdlib = await llm_check_stdlib_async(raw_text, surrounding, languages)
             if is_stdlib:
                 results.append(_make_unresolved(
-                    raw_text, "Filtered: stdlib/external reference (LLM)"
+                    raw_text, "Filtered: stdlib/external reference (LLM)", is_llm_stdlib=True
                 ))
                 continue
                 
@@ -121,7 +123,7 @@ async def resolve_doc_references(
         if llm_winner:
             winner = llm_winner
         else:
-            winner = filter_strict(candidates, raw_text, probable_kind)
+            winner = filter_strict(candidates, context_activated)
 
         if winner:
             # Build the resolved link
@@ -159,7 +161,7 @@ async def resolve_doc_references(
     return results
 
 
-def _make_unresolved(raw_text: str, reason: str) -> ResolvedLink:
+def _make_unresolved(raw_text: str, reason: str, is_llm_stdlib: bool = False) -> ResolvedLink:
     """Create an unresolved link result."""
     return ResolvedLink(
         doc_ref_raw_text=raw_text,
@@ -170,4 +172,5 @@ def _make_unresolved(raw_text: str, reason: str) -> ResolvedLink:
         linkage_reason=reason,
         drifts=[],
         is_stale=True,
+        is_llm_stdlib=is_llm_stdlib
     )

@@ -1,5 +1,5 @@
 """
-Filter 3: Abstract Type Filter.
+Filter 3: Concrete Type Filter.
 When multiple candidates remain and they share an inheritance relationship,
 prefer the most concrete type that directly declares the member.
 Only traces up the inheritance chain if no concrete match declares the member.
@@ -8,12 +8,12 @@ Only traces up the inheritance chain if no concrete match declares the member.
 from app.reconciliation.candidate_finder import Candidate
 
 
-def filter_by_abstract_type(
+def filter_by_concrete_type(
     candidates: list[Candidate],
     all_entities: dict[str, dict] | None = None,
 ) -> list[Candidate]:
     """
-    Filter 3: Abstract Type Filter.
+    Filter 3: Concrete Type Filter.
 
     Ranks candidates by inheritance depth when multiple remain:
     - Prefer the most concrete type (the one at the bottom of the hierarchy)

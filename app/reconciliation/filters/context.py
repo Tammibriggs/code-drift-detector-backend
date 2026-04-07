@@ -26,7 +26,7 @@ def filter_by_context(
     ref: dict,
     doc_refs_by_id: dict,
     all_entities_map: dict
-) -> list[Candidate]:
+) -> tuple[list[Candidate], bool]:
     """
     Filter 2: Context Filter for Accessors and Callables.
     Evaluates escalating spheres of context (Immediate -> Local -> Global). 
@@ -36,13 +36,13 @@ def filter_by_context(
     3. Hierarchy Filter (Descendants: candidate matches descendant class parentName)
     """
     if len(candidates) <= 1:
-        return candidates
+        return candidates, False
 
     probable_kind = ref.get("probableKind")
-    raw_text = ref.get("rawText", "")
+    term_parent = ref.get("parent", "")
     
     if probable_kind not in ("accessor", "callable", "unknown"):
-        return candidates
+        return candidates, False
 
     ctx = ref.get("context", {})
     imm_ids = set(ctx.get("immediate", []))
@@ -60,7 +60,7 @@ def filter_by_context(
         if not c_ids: continue
 
         # Resolve context IDs to their actual CodeEntity documents natively
-        context_entities = []
+        context_class_entities = []
         for cid in c_ids:
             context_ref = doc_refs_by_id.get(cid)
             if not context_ref: continue
@@ -70,22 +70,22 @@ def filter_by_context(
             # Find entities in all_entities_map mapping to this name natively
             for entity in all_entities_map.values():
                 if entity.get("name") == name and entity.get("type") == "class":
-                    context_entities.append(entity)
+                    context_class_entities.append(entity)
         
         # 1. Context Filter (Matches Context Class directly)
-        for entity in context_entities:
+        for entity in context_class_entities:
             class_name = entity.get("name")
             matched = [c for c in candidates if c.parent_name == class_name]
-            if matched: return matched
+            if matched: return matched, True
 
         # 2. Context Hierarchy Filter (Ancestors of the Class)
-        for entity in context_entities:
+        for entity in context_class_entities:
             for ancestor in entity.get("inheritanceChain", []):
                 matched = [c for c in candidates if c.parent_name == ancestor]
-                if matched: return matched
+                if matched: return matched, True
 
         # 3. Context Hierarchy Filter (Descendants of the Class)
-        for entity in context_entities:
+        for entity in context_class_entities:
             class_name = entity.get("name")
             
             # Find all classes that inherit from our context class
@@ -96,30 +96,30 @@ def filter_by_context(
             
             for desc_name in descendants:
                 matched = [c for c in candidates if c.parent_name == desc_name]
-                if matched: return matched
+                if matched: return matched, True
 
-    # 4. Fallback: Context Name Similarity
+    # 4. Fallback: Context Name Similarity for sub-accessors and language ambigious static members e.g ketchen.list() vs Kitchen.list()
     ranked = []
     max_score = 0.0
     for c in candidates:
         if not c.parent_name: continue
-        score = _compute_name_similarity(raw_text, c.parent_name)
+        score = _compute_name_similarity(term_parent, c.parent_name)
         if score > 0:
             ranked.append((score, c))
             max_score = max(max_score, score)
 
     if probable_kind == "callable":
         if max_score > 0:
-            return [c for score, c in ranked if score == max_score]
+            return [c for score, c in ranked if score == max_score], True
         else:
             # Elimination rule: zero matching parentNames across potential candidates.
             # We assume it's a global function (which has no parent_name).
             global_funcs = [c for c in candidates if not c.parent_name]
-            if global_funcs: return global_funcs
-            return [] # eliminate all entirely
-            
+            if global_funcs: return global_funcs, True
+            return [], True # eliminate all entirely
+    # Eliminate candidates with a score less than the computed max_score        
     elif probable_kind == "accessor":
         if max_score > 0:
-            return [c for score, c in ranked if score == max_score]
+            return [c for score, c in ranked if score == max_score], True
 
-    return candidates
+    return candidates, False

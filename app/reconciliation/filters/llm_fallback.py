@@ -37,9 +37,10 @@ B) A specific class, method, or entity in the developer's project/SDK.
 If the term is a standard library/system reference (A), respond with exactly the word: STDLIB
 If the term is a project-specific entity (B), or you are unsure, respond with exactly the word: PROJECT"""
 
-def _build_stdlib_prompt(raw_text: str, surrounding_text: str | None, language: str | None) -> str:
+def _build_stdlib_prompt(raw_text: str, surrounding_text: str | None, languages: set[str] | None) -> str:
+    lang_str = ", ".join(sorted(languages)) if languages else "unknown"
     parts = [
-        f"Language context: {language or 'unknown'}",
+        f"Language context: {lang_str}",
         f"Documentation term: `{raw_text}`",
         "",
     ]
@@ -106,13 +107,13 @@ def _get_genai_client() -> "genai.Client | None":
 
 # --- Sync Functions ---
 
-def llm_check_stdlib_sync(raw_text: str, surrounding_text: str | None, language: str | None) -> bool:
+def llm_check_stdlib_sync(raw_text: str, surrounding_text: str | None, languages: set[str] | None) -> bool:
     """Use Gemini to evaluate if a doc term is a stdlib reference. Returns True if STDLIB."""
     client = _get_genai_client()
     if not client:
         return False
         
-    prompt = _build_stdlib_prompt(raw_text, surrounding_text, language)
+    prompt = _build_stdlib_prompt(raw_text, surrounding_text, languages)
     try:
         response = client.models.generate_content(
             model='gemini-2.5-flash',
@@ -181,12 +182,13 @@ def llm_disambiguate_sync(
 
 # --- Async Functions ---
 
-async def llm_check_stdlib_async(raw_text: str, surrounding_text: str | None, language: str | None) -> bool:
+async def llm_check_stdlib_async(raw_text: str, surrounding_text: str | None, languages: set[str] | None) -> bool:
+    """Async version: use Gemini to evaluate if a doc term is a stdlib reference."""
     client = _get_genai_client()
     if not client:
         return False
         
-    prompt = _build_stdlib_prompt(raw_text, surrounding_text, language)
+    prompt = _build_stdlib_prompt(raw_text, surrounding_text, languages)
     try:
         response = await client.aio.models.generate_content(
             model='gemini-2.5-flash',

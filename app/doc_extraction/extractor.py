@@ -22,19 +22,6 @@ FENCED_BLOCK_RE = re.compile(
     re.MULTILINE | re.DOTALL,
 )
 
-# API endpoint patterns: GET /path, POST /api/v1/users, etc.
-ENDPOINT_RE = re.compile(
-    r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[a-zA-Z0-9_/:.\-{}*]+)",
-    re.IGNORECASE,
-)
-
-# Path-only patterns in backticks: `/api/v1/users`, `/users/:id`
-PATH_RE = re.compile(r"^/[a-zA-Z0-9_/:.\-{}*]+$")
-
-# # CLI command patterns: `$ command --flag`, `npx my-cli build`, `--flag`
-# CLI_DOLLAR_RE = re.compile(r"^\$\s+(.+)$", re.MULTILINE)
-# CLI_FLAG_RE = re.compile(r"(?<!\w)(--?[a-zA-Z][a-zA-Z0-9\-]*)")
-
 # Markdown heading pattern (ATX style: # Heading, ## Heading, etc.)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
 
@@ -66,8 +53,31 @@ NOISE_TERMS = {
     "e.g.", "i.e.", "etc.",
 }
 
+# URL pattern for rejecting URL-like terms
+URL_LIKE_RE = re.compile(
+    r"(https?://|www\.|.*\.com\b|.*\.org\b|.*\.io\b|.*\.net\b|.*\.dev\b|.*\.co\b)",
+    re.IGNORECASE,
+)
+
+# Valid code identifier: camelCase, PascalCase, snake_case, SCREAMING_SNAKE,
+# simple lowercase, function calls (with parens), and dot-qualified chains.
+# Rejects: hyphens, spaces, URLs, file paths, versions, etc.
+VALID_IDENTIFIER_RE = re.compile(
+    r"^[a-zA-Z_$][a-zA-Z0-9_$]*"  # Base identifier
+    r"(\([^)]*\))?$"               # Optional call parens
+)
+
 FILE_PATH_RE = re.compile(r"^[\./].*\.\w{1,6}$")
 VERSION_RE = re.compile(r"^v?\d+\.\d+(\.\d+)?$")
+
+# Languages we have code entity extractors for (skip all others)
+SUPPORTED_LANGUAGES = {
+    "typescript", "ts", "javascript", "js",
+    "python", "py",
+    "go", "golang",
+    "java",
+    "ruby", "rb",
+}
 
 # Dict representing a single extracted doc reference
 DocRefDict = Dict[str, Any]  
@@ -98,6 +108,7 @@ def _is_cli_like(term: str) -> bool:
     return False
 
 def _is_noise_term(term: str) -> bool:
+    """Check if a term is noise (common words, file paths, versions, etc.)."""
     lower = term.strip().lower()
     if lower in NOISE_TERMS: return True
     if FILE_PATH_RE.match(term): return True
@@ -106,6 +117,71 @@ def _is_noise_term(term: str) -> bool:
     if term.strip().replace(".", "").replace("-", "").isdigit(): return True
     if _is_cli_like(term): return True
     return False
+
+
+def _is_valid_code_term(term: str) -> bool:
+    """
+    Strict validation: only accept terms that resemble code identifiers.
+    Accepts:
+      - Compound identifiers: camelCase, PascalCase, snake_case, SCREAMING_SNAKE
+      - Simple identifiers: all lowercase single words (add, execute)
+      - Function calls: term() with parentheses
+      - Qualified chains: dot-separated identifiers (supabase.auth)
+    Rejects:
+      - Hyphenated terms: supabase-js
+      - Spaced terms: openid email profile
+      - URLs: example.com, https://...
+      - File paths, versions, etc.
+    """
+    stripped = term.strip()
+    if not stripped:
+        return False
+
+    # Reject terms with spaces (multi-word non-identifiers)
+    if " " in stripped:
+        return False
+
+    # Reject terms with hyphens (package names, CLI flags, etc.)
+    if "-" in stripped:
+        return False
+
+    # Reject URL-like terms
+    if URL_LIKE_RE.search(stripped):
+        return False
+
+    # Reject file paths
+    if FILE_PATH_RE.match(stripped):
+        return False
+
+    # Reject version strings
+    if VERSION_RE.match(stripped):
+        return False
+
+    # For dot-qualified chains (supabase.auth.signIn), validate each segment
+    if "." in stripped:
+        # Strip trailing parens for chain validation
+        base = stripped.rstrip(")")
+        paren_idx = base.find("(")
+        if paren_idx != -1:
+            base = base[:paren_idx]
+
+        segments = base.split(".")
+        # Each segment must look like a valid identifier
+        for seg in segments:
+            if not seg:
+                return False
+            if not VALID_IDENTIFIER_RE.match(seg):
+                return False
+        return True
+
+    # Single term — must match a valid identifier pattern
+    # Strip parens for validation: "add()" → "add"
+    base = stripped
+    paren_idx = base.find("(")
+    if paren_idx != -1:
+        base = base[:paren_idx]
+
+    return bool(VALID_IDENTIFIER_RE.match(base))
 
 def _get_line_number(content: str, char_offset: int) -> int:
     return content[:char_offset].count("\n") + 1
@@ -160,6 +236,7 @@ def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], 
         "parent": None,
         "context": {"immediate": [], "local": [], "global": []},
         "variableName": None,
+        "firstSegment": raw_text.split('.')[0] if '.' in raw_text else None,
         "surroundingText": surrounding_text,
     }
 
@@ -169,6 +246,9 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
     refs = []
     parent_id = None
     chain_ids = []
+    
+    # firstSegment is only set for dot-chain terms, not single terms
+    first_segment = parts[0] if len(parts) > 1 else None
 
     # Filter out pure noise parts, but don't mark seen for individual string splits unless they're alone
     for i, part in enumerate(parts):
@@ -200,6 +280,7 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             "parent": parent_id,
             "context": {"immediate": [], "local": [], "global": []},
             "variableName": None,
+            "firstSegment": first_segment,
             "surroundingText": surrounding_text,
         }
         refs.append(ref)
@@ -319,14 +400,11 @@ def _extract_code_block_with_ast(
                                 ref["variableName"] = _node_text(var_node).strip()
                         yield ref
 
-            # --- Individual Identifier in certain contexts ---
+            # --- Skip class/function declarations (we only want usage, not definitions) ---
             elif node.type == "identifier" and node.parent:
-                if node.parent.type in ("class_declaration", "interface_declaration", "type_alias_declaration", "enum_declaration", "class_definition", "function_definition"):
-                    name = _node_text(node)
-                    if name[0:1].isupper():
-                        term_line = line_offset + node.start_point[0]
-                        ref = _emit_base(name, term_line, section_heading, surrounding_text, "code_block", seen)
-                        if ref: yield ref
+                if node.parent.type in ("class_declaration", "interface_declaration", "type_alias_declaration", "enum_declaration", "class_definition", "function_definition", "function_declaration"):
+                    _mark_subtree_visited(node, visited)
+                    continue
 
             for child in reversed(node.children):
                 stack.append(child)
@@ -406,20 +484,67 @@ def _extract_code_block_with_regex(
 
 # ==================== Main extraction function ====================
 
+def _build_skip_zones(content: str) -> list[tuple[int, int]]:
+    """
+    Pre-scan fenced code blocks to find skip zones.
+    A skip zone starts after an unsupported-language block ends and
+    continues until the next supported-language block starts (or EOF).
+    Inline terms within skip zones are not extracted.
+    """
+    # Collect all fenced blocks with their positions and language tags
+    blocks = []
+    for match in FENCED_BLOCK_RE.finditer(content):
+        language = (match.group(1) or "").lower()
+        blocks.append({
+            "language": language,
+            "start": match.start(),
+            "end": match.end(),
+            "is_supported": language in SUPPORTED_LANGUAGES or language == "",
+        })
+
+    skip_zones: list[tuple[int, int]] = []
+    i = 0
+    while i < len(blocks):
+        block = blocks[i]
+        if not block["is_supported"] and block["language"] != "":
+            # Unsupported block found — start a skip zone after it
+            zone_start = block["end"]
+
+            # Find the next supported block to end the skip zone
+            zone_end = len(content)  # Default: until EOF
+            for j in range(i + 1, len(blocks)):
+                if blocks[j]["is_supported"]:
+                    zone_end = blocks[j]["start"]
+                    break
+                # If the next block is also unsupported, extend the skip zone past it
+
+            skip_zones.append((zone_start, zone_end))
+        i += 1
+
+    return skip_zones
+
+
+def _in_skip_zone(offset: int, skip_zones: list[tuple[int, int]]) -> bool:
+    """Check if a character offset falls within any skip zone."""
+    for zone_start, zone_end in skip_zones:
+        if zone_start <= offset < zone_end:
+            return True
+    return False
+
+
 def extract_doc_references(content: str) -> Iterator[DocRefDict]:
+    """
+    Extract code-like terms from markdown documentation.
+    Only extracts from supported-language code blocks and inline terms
+    outside of skip zones (regions following unsupported code blocks).
+    """
     seen_terms: set[str] = set()
     all_refs = []
 
-    # 1. Endpoint patterns
-    for match in ENDPOINT_RE.finditer(content):
-        term = f"{match.group(1).upper()} {match.group(2)}"
-        line = _get_line_number(content, match.start())
-        ref = _emit_base(term, line, _find_current_heading(content, match.start()), _get_surrounding_text(content, match.start(), match.end()), "endpoint", seen_terms)
-        if ref:
-            ref["probableKind"] = "endpoint"
-            all_refs.append(ref)
+    # Pre-scan to identify skip zones (after unsupported code blocks)
+    skip_zones = _build_skip_zones(content)
 
-    # 2. Fenced code blocks
+    # 1. Fenced code blocks — only extract from supported languages
     for match in FENCED_BLOCK_RE.finditer(content):
         language = match.group(1) or ""
         code_body = match.group(2)
@@ -427,44 +552,35 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         section_heading = _find_current_heading(content, match.start())
         surrounding = _get_surrounding_text(content, match.start(), match.end())
 
-        extractor = _extract_code_block_with_ast if language.lower() in AST_SUPPORTED_LANGUAGES else _extract_code_block_with_regex
-        for ref in extractor(code_body, language, block_line + 1, section_heading, surrounding):
-            seen_terms.add(ref["rawText"]) # Prevent inline dupes
-            all_refs.append(ref)
-
-    # 3. Inline backtick terms
-    for match in INLINE_CODE_RE.finditer(content):
-        term = match.group(1).strip()
-        line = _get_line_number(content, match.start())
-        section_heading = _find_current_heading(content, match.start())
-        surrounding = _get_surrounding_text(content, match.start(), match.end())
-
-        if PATH_RE.match(term) or ENDPOINT_RE.match(term):
-            ref = _emit_base(term, line, section_heading, surrounding, "endpoint", seen_terms)
-            if ref:
-                ref["probableKind"] = "endpoint"
-                all_refs.append(ref)
+        # Skip unsupported language code blocks
+        if language.lower() not in SUPPORTED_LANGUAGES and language != "":
             continue
 
-        # if CLI_FLAG_RE.match(term):
-        #     ref = _emit_base(term, line, section_heading, surrounding, "cli_command", seen_terms)
-        #     if ref:
-        #         ref["probableKind"] = "cli_command"
-        #         all_refs.append(ref)
-        #     continue
-
-        # General code term - use chain splitter
-        for ref in _emit_term_chain(term, line, section_heading, surrounding, "inline_code", seen_terms):
+        extractor = _extract_code_block_with_ast if language.lower() in AST_SUPPORTED_LANGUAGES else _extract_code_block_with_regex
+        for ref in extractor(code_body, language, block_line + 1, section_heading, surrounding):
+            seen_terms.add(ref["rawText"])  # Prevent inline dupes
             all_refs.append(ref)
 
-    # # 4. Extract CLI $ commands (outside of backticks)
-    # for match in CLI_DOLLAR_RE.finditer(content):
-    #     command = match.group(1).strip()
-    #     line = _get_line_number(content, match.start())
-    #     ref = _emit_base(command, line, _find_current_heading(content, match.start()), _get_surrounding_text(content, match.start(), match.end()), "cli_command", seen_terms)
-    #     if ref:
-    #         ref["probableKind"] = "cli_command"
-    #         all_refs.append(ref)
+    # 2. Inline backtick terms — skip if inside a skip zone
+    for match in INLINE_CODE_RE.finditer(content):
+        term = match.group(1).strip()
+        offset = match.start()
+
+        # Skip inline terms residing in a skip zone (after unsupported blocks)
+        if _in_skip_zone(offset, skip_zones):
+            continue
+
+        # Validate that the term resembles a code entity
+        if not _is_valid_code_term(term):
+            continue
+
+        line = _get_line_number(content, offset)
+        section_heading = _find_current_heading(content, offset)
+        surrounding = _get_surrounding_text(content, offset, match.end())
+
+        # General code term — use chain splitter
+        for ref in _emit_term_chain(term, line, section_heading, surrounding, "inline_code", seen_terms):
+            all_refs.append(ref)
 
     # ==================== Variable Resolution & Context Pass ====================
     # Build maps for local and global context
@@ -477,11 +593,9 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         local_map[sh].append(r["_id"])
 
     # Resolve variables to Type definitions (e.g. client -> Freeapiapp)
-    # We look for any term with variableName == un-resolved variable term.
     for r in all_refs:
         if r["probableKind"] == "unknown" and r["parent"] is None and r["rawText"][0].islower():
-            # It's the first term in a chain, and lowercase. Likely an instantiated variable.
-            # Look in local context first, then global
+            # First term in a chain, lowercase — likely an instantiated variable
             sh = r["sectionHeading"] or "UNKNOWN"
             local_candidates = [cand for cand in all_refs if cand["_id"] in local_map[sh]]
             
@@ -500,16 +614,12 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                         break
             
             if resolved_class:
-                # Resolve variable to its class name (acting as an instantiated type itself)
                 r["rawText"] = resolved_class
                 r["probableKind"] = "type_like" 
-                # Note: This is an accessor conceptually, or maybe it should be "type_like" since it's now a Class.
-                # Assuming "accessor" keeps it in the context chain logic.
             else:
-                # Fallback to accessor if no variable mapping exists
                 r["probableKind"] = "accessor"
 
-    # Finally assign contexts to each ref
+    # Assign contexts to each ref
     for r in all_refs:
         sh = r["sectionHeading"] or "UNKNOWN"
         r["context"]["local"] = [tid for tid in local_map[sh] if tid != r["_id"]]

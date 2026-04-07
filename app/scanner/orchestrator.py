@@ -37,7 +37,7 @@ EXTRACTORS = [
     GoExtractor(),
     JavaExtractor(),
     RubyExtractor(),
-    CLIExtractor(),
+    # CLIExtractor(),
 ]
 
 # File extensions considered as documentation files
@@ -78,33 +78,26 @@ def _content_hash(content: str) -> str:
     return hashlib.md5(content.encode("utf-8")).hexdigest()
 
 
-def _detect_language(repo_name: str, file_paths: list[str]) -> str | None:
+def _detect_languages(file_paths: list[str]) -> set[str]:
     """
-    Detect the primary language of a code repo based on file extensions.
-    Returns a language string for stdlib filtering.
+    Detect all languages present in a code repo based on file extensions.
+    Returns a set of language strings for scoped stdlib filtering.
     """
-    ext_counts: dict[str, int] = {}
-    for fp in file_paths:
-        if "." in fp:
-            ext = fp.rsplit(".", 1)[-1].lower()
-            ext_counts[ext] = ext_counts.get(ext, 0) + 1
-
     # Map extensions to language names
     ext_to_lang = {
         "ts": "typescript", "tsx": "typescript", "js": "javascript", "jsx": "javascript",
         "py": "python", "go": "go", "java": "java", "rb": "ruby",
-        "rs": "rust", "kt": "kotlin",
     }
 
-    best_lang = None
-    best_count = 0
-    for ext, count in ext_counts.items():
-        lang = ext_to_lang.get(ext)
-        if lang and count > best_count:
-            best_count = count
-            best_lang = lang
+    languages = set()
+    for fp in file_paths:
+        if "." in fp:
+            ext = fp.rsplit(".", 1)[-1].lower()
+            lang = ext_to_lang.get(ext)
+            if lang:
+                languages.add(lang)
 
-    return best_lang
+    return languages
 
 
 async def run_scan(
@@ -193,8 +186,8 @@ async def run_scan(
 
             print(f"[Scan] Indexed {len(entities_for_repo)} entities from {repo_full_name}")
 
-        # Detect the primary language from analyzed source files
-        detected_language = _detect_language("", all_code_file_paths)
+        # Detect all languages present across the code repos
+        detected_languages = _detect_languages(all_code_file_paths)
 
         # ============================================================
         # PHASE 2: Doc Page Fetching & Upsert (progress 50% – 65%)
@@ -286,7 +279,7 @@ async def run_scan(
             text_content = page_info["textContent"]
 
             # Extract code-like terms from the markdown content
-            refs = list(extract_doc_references(text_content, primary_language=detected_language))
+            refs = list(extract_doc_references(text_content))
 
             # Attach page and project IDs to each ref
             for ref in refs:
@@ -316,7 +309,7 @@ async def run_scan(
         resolved_links = await resolve_doc_references(
             all_doc_refs,
             all_entities,
-            language=detected_language,
+            languages=detected_languages,
             use_llm_fallback=True,
         )
 

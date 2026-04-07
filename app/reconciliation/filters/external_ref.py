@@ -70,6 +70,8 @@ STDLIB_NAMES: dict[str, set[str]] = {
     },
 
     "java": {
+        # Root namespaces
+        "java", "javax",
         # java.lang.*
         "Object", "String", "Integer", "Long", "Double", "Float",
         "Boolean", "Byte", "Short", "Character", "Number",
@@ -112,12 +114,63 @@ for names in STDLIB_NAMES.values():
     ALL_STDLIB_NAMES.update(names)
 
 
+def is_stdlib_reference(
+    raw_text: str,
+    first_segment: str | None,
+    surrounding_text: str | None,
+    languages: set[str] | None,
+) -> bool:
+    """
+    Core logic to determine if a term matches STDLIB names
+    and is not wrapped/extended by the project wrapper context.
+    Uses a scoped stdlib set built from the detected project languages.
+    """
+    base_name = raw_text.strip()
+    paren_idx = base_name.find("(")
+    if paren_idx != -1:
+        base_name = base_name[:paren_idx].strip()
+
+    # Build scoped stdlib set from detected project languages
+    if languages:
+        stdlib_set: set[str] = set()
+        for lang in languages:
+            stdlib_set.update(STDLIB_NAMES.get(lang, set()))
+    else:
+        # No languages detected — use empty set (no false positives)
+        stdlib_set = set()
+
+    # Match if either the base name or the tracked first segment is stdlib
+    is_stdlib = (
+        base_name in stdlib_set or 
+        (first_segment and first_segment in stdlib_set)
+    )
+
+    if not is_stdlib:
+        return False  # Not a stdlib name
+
+    # The name matches a stdlib name. Check surrounding text for context:
+    if surrounding_text:
+        lower_context = surrounding_text.lower()
+        # Indicators that the project overrides/wraps the stdlib name
+        override_hints = [
+            "extends", "implements", "wraps", "overrides",
+            "custom", "our", "this", "the sdk", "the client",
+            "we provide", "this library",
+        ]
+        for hint in override_hints:
+            if hint in lower_context:
+                return False  # Likely a project wrapper
+
+    return True
+
+
 def filter_external_references(
     candidates: list[Candidate],
     raw_text: str,
     probable_kind: str | None,
     surrounding_text: str | None,
-    language: str | None = None,
+    languages: set[str] | None = None,
+    first_segment: str | None = None,
 ) -> list[Candidate] | None:
     """
     Filter 1: External Reference Filter.
@@ -130,42 +183,7 @@ def filter_external_references(
     - None: term is a stdlib reference, eliminate all candidates
     - candidates list (unchanged): term is not stdlib, pass through
     """
-    # Extract the base name for matching
-    base_name = raw_text.strip()
-    paren_idx = base_name.find("(")
-    if paren_idx != -1:
-        base_name = base_name[:paren_idx].strip()
-
-    # For dotted references, check both the last segment and the root namespace
-    # E.g., "console.log" → check both "log" and "console"
-    root_name = None
-    if "." in base_name:
-        parts = base_name.split(".")
-        root_name = parts[0]  # e.g., "console" from "console.log"
-        base_name = parts[-1]  # e.g., "log" from "console.log"
-
-    # Check against language-specific stdlib
-    stdlib_set = STDLIB_NAMES.get(language or "", ALL_STDLIB_NAMES)
-
-    # Match if either the base name or root namespace is stdlib
-    is_stdlib = base_name in stdlib_set or (root_name and root_name in stdlib_set)
-
-    if not is_stdlib:
-        return candidates  # Not a stdlib name, pass through
-
-    # The name matches a stdlib name. Check surrounding text for context:
-    # If the docs are wrapping/extending the stdlib name, keep the candidates.
-    if surrounding_text:
-        lower_context = surrounding_text.lower()
-        # Indicators that the project overrides/wraps the stdlib name
-        override_hints = [
-            "extends", "implements", "wraps", "overrides",
-            "custom", "our", "this", "the sdk", "the client",
-            "we provide", "this library",
-        ]
-        for hint in override_hints:
-            if hint in lower_context:
-                return candidates  # Likely a project wrapper, keep candidates
-
-    # The term is a stdlib reference — eliminate all candidates
-    return None
+    if is_stdlib_reference(raw_text, first_segment, surrounding_text, languages):
+        return None
+        
+    return candidates
