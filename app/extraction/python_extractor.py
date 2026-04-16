@@ -362,14 +362,23 @@ class PythonExtractor(BaseExtractor):
             }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
-        """Parse a Python file and yield all public code entities."""
+        """
+        Parse a Python file and yield public code entities and alias records.
+        Detects import-as aliases (from X import Y as Z) and variable aliases (Z = Y).
+        """
         tree = self._parser.parse(source_bytes)
         root = tree.root_node
 
         # Check if this is an __init__.py — all top-level defs are "exported"
         is_init = file_path.endswith("__init__.py")
 
-        # Try to find __all__ to determine explicit exports
+        # Alias records to yield at the end
+        alias_records: list[dict] = []
+
+        # ============================================================
+        # PRE-SCAN: Collect __all__ exports and alias patterns
+        # ============================================================
+
         all_exports: set[str] | None = None
         for child in root.children:
             if child.type == "expression_statement":
@@ -388,7 +397,53 @@ class PythonExtractor(BaseExtractor):
                                     if name:
                                         all_exports.add(name)
 
+            # --- from X import Y as Z ---
+            elif child.type == "import_from_statement":
+                for sub in child.children:
+                    if sub.type == "aliased_import":
+                        name_node = sub.child_by_field_name("name")
+                        alias_node = sub.child_by_field_name("alias")
+                        if name_node and alias_node:
+                            original = self._get_node_text(name_node, source_bytes)
+                            alias = self._get_node_text(alias_node, source_bytes)
+                            if original != alias:
+                                alias_records.append({
+                                    "type": "alias",
+                                    "name": alias,
+                                    "originalName": original,
+                                    "filePath": file_path,
+                                })
+
+        # ============================================================
+        # MAIN SCAN: Variable aliases and entity extraction
+        # ============================================================
+
         for child in root.children:
+
+            # --- Z = Y (top-level variable alias, bare identifier RHS) ---
+            if child.type == "expression_statement":
+                for sub in child.children:
+                    if sub.type == "assignment":
+                        left = sub.child_by_field_name("left")
+                        right = sub.child_by_field_name("right")
+                        if not left or not right:
+                            continue
+                        # Only bare identifier on both sides (not __all__, not attribute access)
+                        if left.type != "identifier" or right.type != "identifier":
+                            continue
+                        alias_name = self._get_node_text(left, source_bytes)
+                        original_name = self._get_node_text(right, source_bytes)
+                        # Skip __all__ and internal names
+                        if alias_name.startswith("_") or alias_name == "__all__":
+                            continue
+                        if alias_name != original_name:
+                            alias_records.append({
+                                "type": "alias",
+                                "name": alias_name,
+                                "originalName": original_name,
+                                "filePath": file_path,
+                            })
+
             # Handle decorated definitions (unwrap decorator to get the actual def/class)
             actual_node = child
             if child.type == "decorated_definition":
@@ -425,6 +480,7 @@ class PythonExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": self._extract_parameters(actual_node, source_bytes),
                     "inheritanceChain": [],
+                    "aliases": [],
                 }
 
             elif actual_node.type == "class_definition":
@@ -459,14 +515,23 @@ class PythonExtractor(BaseExtractor):
                     "isSupportingType": is_supporting,
                     "parameters": [],
                     "inheritanceChain": heritage,
+                    "aliases": [],
                 }
 
                 # Extract public methods from the class
-                yield from self._extract_class_methods(
+                for method_entity in self._extract_class_methods(
                     actual_node, name, file_path, source_bytes
-                )
+                ):
+                    method_entity["aliases"] = []
+                    yield method_entity
 
                 # Extract sub-resource accessor fields from __init__
-                yield from self._extract_class_accessors(
+                for accessor_entity in self._extract_class_accessors(
                     actual_node, name, file_path, source_bytes
-                )
+                ):
+                    accessor_entity["aliases"] = []
+                    yield accessor_entity
+
+        # Yield all alias records at the end
+        yield from alias_records
+

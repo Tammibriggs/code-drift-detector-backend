@@ -245,6 +245,7 @@ class JavaExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": [],
                     "inheritanceChain": [],
+                    "aliases": [],
                 }
 
     def _extract_class_members(
@@ -287,6 +288,7 @@ class JavaExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": self._extract_parameters(member, source_bytes),
                     "inheritanceChain": [],
+                    "aliases": [],
                 }
 
             # Note: constants (public static final) are no longer extracted
@@ -337,6 +339,7 @@ class JavaExtractor(BaseExtractor):
                 "isSupportingType": False,
                 "parameters": [],
                 "inheritanceChain": heritage,
+                "aliases": [],
             }
 
             # Extract public methods from the class
@@ -377,6 +380,7 @@ class JavaExtractor(BaseExtractor):
                 "isSupportingType": True,
                 "parameters": [],
                 "inheritanceChain": heritage,
+                "aliases": [],
             }
 
             # Extract interface method signatures
@@ -399,6 +403,7 @@ class JavaExtractor(BaseExtractor):
                                 "isSupportingType": True,
                                 "parameters": self._extract_parameters(member, source_bytes),
                                 "inheritanceChain": [],
+                                "aliases": [],
                             }
 
         elif node.type == "enum_declaration":
@@ -430,4 +435,5 @@ class JavaExtractor(BaseExtractor):
                 "isSupportingType": True,
                 "parameters": [],
                 "inheritanceChain": [],
+                "aliases": [],
             }

@@ -338,138 +338,189 @@ class TypeScriptExtractor(BaseExtractor):
             }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
-        """Parse a TS/JS file and yield all exported code entities."""
+        """
+        Parse a TS/JS file and yield exported code entities and alias records.
+        Uses a 2-pass approach:
+          Pass 1: Collect all exported names, import aliases, and variable aliases
+          Pass 2: Process declarations, yield entities and alias records
+        """
         parser, language = self._get_parser_and_language(file_path)
         tree = parser.parse(source_bytes)
         root = tree.root_node
 
+        # ============================================================
+        # PASS 1: Collect exports, imports, and variable aliases
+        # ============================================================
+
+        # Maps internal_name -> list of exported alias names
+        exported_names: dict[str, list[str]] = {}
+        # Tracks which export_statement nodes contain inline declarations
+        inline_export_ids: set[int] = set()
+        # Alias records to yield at the end
+        alias_records: list[dict] = []
+
         for child in root.children:
-            # We only care about export_statement nodes at the top level
-            if child.type != "export_statement":
-                continue
 
-            # Walk the export's children to find the actual declaration
-            for decl in child.children:
-                entity = None
-                
-                if decl.type == "function_declaration":
-                    # export function foo() { ... }
-                    name_node = decl.child_by_field_name("name")
+            # --- import { X as Y } from './mod' ---
+            if child.type == "import_statement":
+                for clause in child.children:
+                    if clause.type == "import_clause":
+                        for named in clause.children:
+                            if named.type == "named_imports":
+                                for specifier in named.children:
+                                    if specifier.type == "import_specifier":
+                                        name_node = specifier.child_by_field_name("name")
+                                        alias_node = specifier.child_by_field_name("alias")
+                                        # Only emit alias when there's an actual rename
+                                        if name_node and alias_node:
+                                            original = self._get_node_text(name_node, source_bytes)
+                                            alias = self._get_node_text(alias_node, source_bytes)
+                                            if original != alias:
+                                                alias_records.append({
+                                                    "type": "alias",
+                                                    "name": alias,
+                                                    "originalName": original,
+                                                    "filePath": file_path,
+                                                })
 
-                    if not name_node:
-                        continue
-
-                    name = self._get_node_text(name_node, source_bytes)
-
-                    # Skip internal names and JSDoc annotations
-                    if self._has_internal_jsdoc(decl, source_bytes):
-                        continue
-                    if is_internal_name(name, language="typescript"):
-                        continue
-
-                    entity = {
-                        "name": name,
-                        "type": "function",
-                        "filePath": file_path,
-                        "lineStart": decl.start_point[0] + 1,
-                        "lineEnd": decl.end_point[0] + 1,
-                        "signature": self._extract_signature(decl, source_bytes),
-                        "parentName": None,
-                        "isExported": True,
-                        "isSupportingType": False,
-                        "parameters": self._extract_parameters(decl, source_bytes),
-                        "inheritanceChain": [],
-                    }
-
-                elif decl.type == "lexical_declaration":
-                    # export const foo = () => { ... }
-                    for var_decl in decl.children:
-                        if var_decl.type != "variable_declarator":
-                            continue
-                        name_node = var_decl.child_by_field_name("name")
-                        value_node = var_decl.child_by_field_name("value")
-
-                        if not name_node:
-                            continue
-                        name = self._get_node_text(name_node, source_bytes)
-
-                        # Skip internal names and JSDoc annotations
-                        if self._has_internal_jsdoc(decl, source_bytes):
-                            continue
-                        if is_internal_name(name, language="typescript"):
-                            continue
-
-                        # Only extract arrow functions / function expressions (skip constants)
-                        is_function = value_node and value_node.type in (
-                            "arrow_function", "function", "function_expression"
-                        )
-
-                        if is_function:
-                            # Build signature from the arrow function / function expression
-                            sig = self._extract_signature(value_node, source_bytes, name_override=name)
-
-                            entity = {
-                                "name": name,
-                                "type": "function",
-                                "filePath": file_path,
-                                "lineStart": var_decl.start_point[0] + 1,
-                                "lineEnd": var_decl.end_point[0] + 1,
-                                "signature": sig,
-                                "parentName": None,
-                                "isExported": True,
-                                "isSupportingType": False,
-                                "parameters": self._extract_parameters(value_node, source_bytes),
-                                "inheritanceChain": [],
-                            }
-                        # else: skip non-function constants (no longer extracted)
-
-                        if entity:
-                            yield entity
-                            entity = None  # Reset to avoid double-yield below
-                    continue  # Already yielded inside the loop
-
-                elif decl.type == "class_declaration":
-                    # export class Foo { ... }
-                    name_node = decl.child_by_field_name("name")
-                    if not name_node:
-                        continue
-                    name = self._get_node_text(name_node, source_bytes)
-
-                    # Skip internal classes
-                    if self._has_internal_jsdoc(decl, source_bytes):
-                        continue
-                    if is_internal_name(name, language="typescript"):
-                        continue
-
-                    # Extract class inheritance (extends/implements)
-                    heritage = self._extract_class_heritage(decl, source_bytes)
-
-                    entity = {
-                        "name": name,
-                        "type": "class",
-                        "filePath": file_path,
-                        "lineStart": decl.start_point[0] + 1,
-                        "lineEnd": decl.end_point[0] + 1,
-                        "signature": name,
-                        "parentName": None,
-                        "isExported": True,
-                        "isSupportingType": False,
-                        "parameters": [],
-                        "inheritanceChain": heritage,
-                    }
-                    yield entity
-                    entity = None  # Avoid double yield
-
-                    # Extract public methods from the class
-                    yield from self._extract_class_methods(decl, name, file_path, source_bytes)
-
-                    # Extract sub-resource accessor fields from the class
-                    yield from self._extract_class_accessors(decl, name, file_path, source_bytes)
+            # --- export statements ---
+            elif child.type == "export_statement":
+                decl = child.child_by_field_name("declaration")
+                if decl:
+                    # Inline export (e.g. `export class Foo`)
+                    inline_export_ids.add(child.id)
                     continue
 
-                elif decl.type == "interface_declaration":
-                    # export interface Foo { ... }
-                    name_node = decl.child_by_field_name("name")
+                # `export default Foo`
+                value = child.child_by_field_name("value")
+                if value and value.type in ("identifier", "type_identifier"):
+                    internal_name = self._get_node_text(value, source_bytes)
+                    if internal_name not in exported_names:
+                        exported_names[internal_name] = []
+                    # For default exports, documentation still uses the original name
+                    exported_names[internal_name].append(internal_name)
+                    continue
+
+                # `export { Foo as Bar, Baz }`
+                for grand in child.children:
+                    if grand.type == "export_clause":
+                        for specifier in grand.children:
+                            if specifier.type == "export_specifier":
+                                name_node = specifier.child_by_field_name("name")
+                                alias_node = specifier.child_by_field_name("alias")
+                                if name_node:
+                                    internal_name = self._get_node_text(name_node, source_bytes)
+                                    alias_name = self._get_node_text(alias_node, source_bytes) if alias_node else internal_name
+                                    if internal_name not in exported_names:
+                                        exported_names[internal_name] = []
+                                    exported_names[internal_name].append(alias_name)
+                                    # Emit alias record if renamed
+                                    if alias_name != internal_name:
+                                        alias_records.append({
+                                            "type": "alias",
+                                            "name": alias_name,
+                                            "originalName": internal_name,
+                                            "filePath": file_path,
+                                        })
+
+            # --- CommonJS: module.exports.Y = X  /  exports.Y = X  /  module.exports = X ---
+            elif child.type == "expression_statement":
+                for sub in child.children:
+                    if sub.type != "assignment_expression":
+                        continue
+                    left = sub.child_by_field_name("left")
+                    right = sub.child_by_field_name("right")
+                    if not left or not right or left.type != "member_expression":
+                        continue
+                    if right.type not in ("identifier", "type_identifier"):
+                        continue
+
+                    left_text = self._get_node_text(left, source_bytes)
+                    right_name = self._get_node_text(right, source_bytes)
+
+                    if left_text == "module.exports":
+                        # module.exports = X → mark X as exported
+                        if right_name not in exported_names:
+                            exported_names[right_name] = []
+                        exported_names[right_name].append(right_name)
+                    elif left_text.startswith("module.exports.") or left_text.startswith("exports."):
+                        # module.exports.Y = X  or  exports.Y = X
+                        prop = left.child_by_field_name("property")
+                        if prop:
+                            alias_name = self._get_node_text(prop, source_bytes)
+                            if right_name not in exported_names:
+                                exported_names[right_name] = []
+                            exported_names[right_name].append(alias_name)
+                            if alias_name != right_name:
+                                alias_records.append({
+                                    "type": "alias",
+                                    "name": alias_name,
+                                    "originalName": right_name,
+                                    "filePath": file_path,
+                                })
+
+            # --- const Y = X (variable alias, bare identifier RHS) ---
+            elif child.type == "lexical_declaration":
+                for var_decl in child.children:
+                    if var_decl.type != "variable_declarator":
+                        continue
+                    name_node = var_decl.child_by_field_name("name")
+                    value_node = var_decl.child_by_field_name("value")
+                    if not name_node or not value_node:
+                        continue
+                    # Only bare identifier RHS (not function body, object, etc.)
+                    if value_node.type not in ("identifier", "type_identifier"):
+                        continue
+                    alias_name = self._get_node_text(name_node, source_bytes)
+                    original_name = self._get_node_text(value_node, source_bytes)
+                    if alias_name != original_name:
+                        alias_records.append({
+                            "type": "alias",
+                            "name": alias_name,
+                            "originalName": original_name,
+                            "filePath": file_path,
+                        })
+
+        # ============================================================
+        # PASS 2: Process declarations (inline exports + detached exports)
+        # ============================================================
+
+        def _process_declaration(decl) -> Iterator[CodeEntityDict]:
+            """Process a single declaration node and yield entity dicts."""
+            entity = None
+
+            if decl.type == "function_declaration":
+                name_node = decl.child_by_field_name("name")
+                if not name_node:
+                    return
+                name = self._get_node_text(name_node, source_bytes)
+
+                if self._has_internal_jsdoc(decl, source_bytes):
+                    return
+                if is_internal_name(name, language="typescript"):
+                    return
+
+                entity = {
+                    "name": name,
+                    "type": "function",
+                    "filePath": file_path,
+                    "lineStart": decl.start_point[0] + 1,
+                    "lineEnd": decl.end_point[0] + 1,
+                    "signature": self._extract_signature(decl, source_bytes),
+                    "parentName": None,
+                    "isExported": True,
+                    "isSupportingType": False,
+                    "parameters": self._extract_parameters(decl, source_bytes),
+                    "inheritanceChain": [],
+                    "aliases": [],
+                }
+
+            elif decl.type == "lexical_declaration":
+                for var_decl in decl.children:
+                    if var_decl.type != "variable_declarator":
+                        continue
+                    name_node = var_decl.child_by_field_name("name")
+                    value_node = var_decl.child_by_field_name("value")
                     if not name_node:
                         continue
                     name = self._get_node_text(name_node, source_bytes)
@@ -479,75 +530,175 @@ class TypeScriptExtractor(BaseExtractor):
                     if is_internal_name(name, language="typescript"):
                         continue
 
-                    # Interfaces can also extend other interfaces
-                    heritage = self._extract_class_heritage(decl, source_bytes)
+                    # Only extract arrow functions / function expressions
+                    is_function = value_node and value_node.type in (
+                        "arrow_function", "function", "function_expression"
+                    )
+                    if is_function:
+                        sig = self._extract_signature(value_node, source_bytes, name_override=name)
+                        entity = {
+                            "name": name,
+                            "type": "function",
+                            "filePath": file_path,
+                            "lineStart": var_decl.start_point[0] + 1,
+                            "lineEnd": var_decl.end_point[0] + 1,
+                            "signature": sig,
+                            "parentName": None,
+                            "isExported": True,
+                            "isSupportingType": False,
+                            "parameters": self._extract_parameters(value_node, source_bytes),
+                            "inheritanceChain": [],
+                            "aliases": [],
+                        }
+                    if entity:
+                        yield entity
+                        entity = None
+                return
 
-                    entity = {
-                        "name": name,
-                        "type": "interface",
-                        "filePath": file_path,
-                        "lineStart": decl.start_point[0] + 1,
-                        "lineEnd": decl.end_point[0] + 1,
-                        "signature": name,
-                        "parentName": None,
-                        "isExported": True,
-                        "isSupportingType": True,
-                        "parameters": [],
-                        "inheritanceChain": heritage,
-                    }
+            elif decl.type == "class_declaration":
+                name_node = decl.child_by_field_name("name")
+                if not name_node:
+                    return
+                name = self._get_node_text(name_node, source_bytes)
 
-                elif decl.type == "type_alias_declaration":
-                    # export type Foo = { ... }
-                    name_node = decl.child_by_field_name("name")
-                    if not name_node:
-                        continue
-                    name = self._get_node_text(name_node, source_bytes)
+                if self._has_internal_jsdoc(decl, source_bytes):
+                    return
+                if is_internal_name(name, language="typescript"):
+                    return
 
-                    if self._has_internal_jsdoc(decl, source_bytes):
-                        continue
-                    if is_internal_name(name, language="typescript"):
-                        continue
+                heritage = self._extract_class_heritage(decl, source_bytes)
 
-                    entity = {
-                        "name": name,
-                        "type": "type",
-                        "filePath": file_path,
-                        "lineStart": decl.start_point[0] + 1,
-                        "lineEnd": decl.end_point[0] + 1,
-                        "signature": name,
-                        "parentName": None,
-                        "isExported": True,
-                        "isSupportingType": True,
-                        "parameters": [],
-                        "inheritanceChain": [],
-                    }
+                entity = {
+                    "name": name,
+                    "type": "class",
+                    "filePath": file_path,
+                    "lineStart": decl.start_point[0] + 1,
+                    "lineEnd": decl.end_point[0] + 1,
+                    "signature": name,
+                    "parentName": None,
+                    "isExported": True,
+                    "isSupportingType": False,
+                    "parameters": [],
+                    "inheritanceChain": heritage,
+                    "aliases": [],
+                }
+                yield entity
 
-                elif decl.type == "enum_declaration":
-                    # export enum Foo { ... }
-                    name_node = decl.child_by_field_name("name")
-                    if not name_node:
-                        continue
-                    name = self._get_node_text(name_node, source_bytes)
+                # Extract public methods from the class
+                for method_entity in self._extract_class_methods(decl, name, file_path, source_bytes):
+                    method_entity["aliases"] = []
+                    yield method_entity
 
-                    if self._has_internal_jsdoc(decl, source_bytes):
-                        continue
-                    if is_internal_name(name, language="typescript"):
-                        continue
+                # Extract sub-resource accessor fields
+                for accessor_entity in self._extract_class_accessors(decl, name, file_path, source_bytes):
+                    accessor_entity["aliases"] = []
+                    yield accessor_entity
+                return
 
-                    entity = {
-                        "name": name,
-                        "type": "enum",
-                        "filePath": file_path,
-                        "lineStart": decl.start_point[0] + 1,
-                        "lineEnd": decl.end_point[0] + 1,
-                        "signature": name,
-                        "parentName": None,
-                        "isExported": True,
-                        "isSupportingType": True,
-                        "parameters": [],
-                        "inheritanceChain": [],
-                    }
+            elif decl.type == "interface_declaration":
+                name_node = decl.child_by_field_name("name")
+                if not name_node:
+                    return
+                name = self._get_node_text(name_node, source_bytes)
 
-                # Yield the entity if we created one (and didn't yield it already)
-                if entity:
-                    yield entity
+                if self._has_internal_jsdoc(decl, source_bytes):
+                    return
+                if is_internal_name(name, language="typescript"):
+                    return
+
+                heritage = self._extract_class_heritage(decl, source_bytes)
+
+                entity = {
+                    "name": name,
+                    "type": "interface",
+                    "filePath": file_path,
+                    "lineStart": decl.start_point[0] + 1,
+                    "lineEnd": decl.end_point[0] + 1,
+                    "signature": name,
+                    "parentName": None,
+                    "isExported": True,
+                    "isSupportingType": True,
+                    "parameters": [],
+                    "inheritanceChain": heritage,
+                    "aliases": [],
+                }
+
+            elif decl.type == "type_alias_declaration":
+                name_node = decl.child_by_field_name("name")
+                if not name_node:
+                    return
+                name = self._get_node_text(name_node, source_bytes)
+
+                if self._has_internal_jsdoc(decl, source_bytes):
+                    return
+                if is_internal_name(name, language="typescript"):
+                    return
+
+                entity = {
+                    "name": name,
+                    "type": "type",
+                    "filePath": file_path,
+                    "lineStart": decl.start_point[0] + 1,
+                    "lineEnd": decl.end_point[0] + 1,
+                    "signature": name,
+                    "parentName": None,
+                    "isExported": True,
+                    "isSupportingType": True,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                    "aliases": [],
+                }
+
+            elif decl.type == "enum_declaration":
+                name_node = decl.child_by_field_name("name")
+                if not name_node:
+                    return
+                name = self._get_node_text(name_node, source_bytes)
+
+                if self._has_internal_jsdoc(decl, source_bytes):
+                    return
+                if is_internal_name(name, language="typescript"):
+                    return
+
+                entity = {
+                    "name": name,
+                    "type": "enum",
+                    "filePath": file_path,
+                    "lineStart": decl.start_point[0] + 1,
+                    "lineEnd": decl.end_point[0] + 1,
+                    "signature": name,
+                    "parentName": None,
+                    "isExported": True,
+                    "isSupportingType": True,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                    "aliases": [],
+                }
+
+            if entity:
+                yield entity
+
+        # Iterate root-level nodes: inline exports and detached definitions
+        for child in root.children:
+            is_inline_export = child.id in inline_export_ids
+
+            if child.type == "export_statement" and is_inline_export:
+                # Inline export: declaration is nested inside export_statement
+                decl = child.child_by_field_name("declaration")
+                if decl:
+                    yield from _process_declaration(decl)
+
+            elif child.type in (
+                "function_declaration", "lexical_declaration",
+                "class_declaration", "interface_declaration",
+                "type_alias_declaration", "enum_declaration",
+            ):
+                # Detached definition: only yield if it appears in exported_names
+                for entity in _process_declaration(child):
+                    if entity["name"] in exported_names:
+                        yield entity
+                    # Child methods/accessors of unexported classes are skipped
+                    # because their parent class won't be yielded
+
+        # Yield all alias records at the end
+        yield from alias_records

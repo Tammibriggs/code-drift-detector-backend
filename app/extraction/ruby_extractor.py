@@ -232,6 +232,7 @@ class RubyExtractor(BaseExtractor):
                         "isSupportingType": False,
                         "parameters": [],
                         "inheritanceChain": [],
+                    "aliases": [],
                     }
 
     def _extract_methods(
@@ -273,6 +274,7 @@ class RubyExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
+                    "aliases": [],
                 }
 
             elif child.type == "singleton_method":
@@ -304,6 +306,7 @@ class RubyExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
+                    "aliases": [],
                 }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
@@ -344,6 +347,7 @@ class RubyExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": [],
                     "inheritanceChain": heritage,
+                    "aliases": [],
                 }
 
                 # Extract methods from class body
@@ -375,6 +379,7 @@ class RubyExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": [],
                     "inheritanceChain": [],
+                    "aliases": [],
                 }
 
                 # Extract methods and recurse
@@ -410,4 +415,5 @@ class RubyExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
+                    "aliases": [],
                 }

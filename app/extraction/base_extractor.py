@@ -8,7 +8,11 @@ from typing import Iterator
 import re
 
 # Defines what an extracted entity looks like before MongoDB insertion
-CodeEntityDict = dict  # { name, type, filePath, lineStart, lineEnd, signature, parentName, isExported, isSupportingType, parameters, inheritanceChain }
+CodeEntityDict = dict  # { name, type, filePath, lineStart, lineEnd, signature, parentName, isExported, isSupportingType, parameters, inheritanceChain, aliases }
+
+# Alias record emitted by extractors for re-exports and import aliases.
+# Distinguished from entities by type == "alias".
+AliasDict = dict  # { type: "alias", name, originalName, filePath }
 
 
 class BaseExtractor(ABC):

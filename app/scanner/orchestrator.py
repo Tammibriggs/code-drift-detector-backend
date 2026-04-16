@@ -155,8 +155,11 @@ async def run_scan(
 
             all_code_file_paths.extend(f["path"] for f in all_files)
 
-            # Run extractors on each file
-            entities_for_repo = []
+            # Run extractors on each file, collecting entities and alias records separately
+            entities_for_repo: list[dict] = []
+            aliases_for_repo: list[dict] = []
+            now = datetime.now(timezone.utc)
+
             for file_info in all_files:
                 file_path = file_info["path"]
                 content = file_info["content_bytes"]
@@ -164,16 +167,51 @@ async def run_scan(
                 for extractor in EXTRACTORS:
                     if extractor.can_handle(file_path):
                         try:
-                            for entity in extractor.extract(file_path, content):
-                                entities_for_repo.append({
-                                    **entity,
-                                    "repositoryId": ObjectId(repository_id),
-                                    "projectId": ObjectId(project_id),
-                                    "lastIndexedAt": datetime.now(timezone.utc),
-                                })
+                            for record in extractor.extract(file_path, content):
+                                if record.get("type") == "alias":
+                                    # Alias record — collect for post-processing
+                                    aliases_for_repo.append(record)
+                                else:
+                                    # Regular entity
+                                    entities_for_repo.append({
+                                        **record,
+                                        "repositoryId": ObjectId(repository_id),
+                                        "projectId": ObjectId(project_id),
+                                        "lastIndexedAt": now,
+                                    })
                         except Exception as e:
                             print(f"[Scan] Error extracting from {file_path}: {e}")
                             continue
+
+            # ---- Alias Post-Processing ----
+            # Resolve alias chains transitively and merge into entity dicts
+            if aliases_for_repo and entities_for_repo:
+                # Build a name -> entity index for fast lookup
+                entity_by_name: dict[str, dict] = {}
+                for ent in entities_for_repo:
+                    entity_by_name[ent["name"]] = ent
+
+                # Build alias graph: alias_name -> originalName
+                alias_graph: dict[str, str] = {}
+                for alias in aliases_for_repo:
+                    alias_graph[alias["name"]] = alias["originalName"]
+
+                # Walk each alias chain to find the root entity
+                for alias in aliases_for_repo:
+                    # Resolve transitively (max 10 hops to avoid infinite loops)
+                    current = alias["originalName"]
+                    for _ in range(10):
+                        if current in alias_graph and current not in entity_by_name:
+                            current = alias_graph[current]
+                        else:
+                            break
+
+                    # If the resolved name maps to a real entity, append alias
+                    target = entity_by_name.get(current)
+                    if target and target.get("type") in ("class", "function"):
+                        alias_name = alias["name"]
+                        if alias_name not in target.get("aliases", []):
+                            target.setdefault("aliases", []).append(alias_name)
 
             # Upsert entities into MongoDB (full re-index)
             if entities_for_repo:
@@ -184,7 +222,7 @@ async def run_scan(
                 await db.codeentities.insert_many(entities_for_repo)
                 total_entities += len(entities_for_repo)
 
-            print(f"[Scan] Indexed {len(entities_for_repo)} entities from {repo_full_name}")
+            print(f"[Scan] Indexed {len(entities_for_repo)} entities ({len(aliases_for_repo)} aliases resolved) from {repo_full_name}")
 
         # Detect all languages present across the code repos
         detected_languages = _detect_languages(all_code_file_paths)

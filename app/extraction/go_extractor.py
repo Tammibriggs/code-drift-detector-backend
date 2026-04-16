@@ -220,9 +220,15 @@ class GoExtractor(BaseExtractor):
                     }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
-        """Parse a Go file and yield all exported code entities."""
+        """
+        Parse a Go file and yield exported code entities and alias records.
+        Detects type aliases (type Y = X where X is a type_identifier).
+        """
         tree = self._parser.parse(source_bytes)
         root = tree.root_node
+
+        # Alias records to yield at the end
+        alias_records: list[dict] = []
 
         for child in root.children:
 
@@ -248,6 +254,7 @@ class GoExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
+                    "aliases": [],
                 }
 
             elif child.type == "method_declaration":
@@ -274,6 +281,7 @@ class GoExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
+                    "aliases": [],
                 }
 
             elif child.type == "type_declaration":
@@ -310,12 +318,15 @@ class GoExtractor(BaseExtractor):
                             "isSupportingType": False,
                             "parameters": [],
                             "inheritanceChain": heritage,
+                            "aliases": [],
                         }
 
                         # Extract sub-resource accessor fields from the struct
-                        yield from self._extract_struct_accessors(
+                        for acc in self._extract_struct_accessors(
                             type_node, name, file_path, source_bytes
-                        )
+                        ):
+                            acc["aliases"] = []
+                            yield acc
 
                     elif type_node.type == "interface_type":
                         # Interfaces can embed other interfaces
@@ -338,21 +349,35 @@ class GoExtractor(BaseExtractor):
                             "isSupportingType": True,
                             "parameters": [],
                             "inheritanceChain": embedded,
+                            "aliases": [],
                         }
                     else:
                         # Type alias (e.g., type UserID string)
+                        original_type = self._get_node_text(type_node, source_bytes)
                         yield {
                             "name": name,
                             "type": "type",
                             "filePath": file_path,
                             "lineStart": spec.start_point[0] + 1,
                             "lineEnd": spec.end_point[0] + 1,
-                            "signature": f"{name} = {self._get_node_text(type_node, source_bytes)}",
+                            "signature": f"{name} = {original_type}",
                             "parentName": None,
                             "isExported": True,
                             "isSupportingType": True,
                             "parameters": [],
                             "inheritanceChain": [],
+                            "aliases": [],
                         }
+                        # Emit alias record if RHS is a type_identifier (type Y = X)
+                        if type_node.type == "type_identifier" and name != original_type:
+                            alias_records.append({
+                                "type": "alias",
+                                "name": name,
+                                "originalName": original_type,
+                                "filePath": file_path,
+                            })
 
             # Note: const/var declarations are no longer extracted (removed "constant" type)
+
+        # Yield all alias records at the end
+        yield from alias_records
