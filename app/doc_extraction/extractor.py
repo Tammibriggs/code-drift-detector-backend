@@ -5,9 +5,10 @@ Handles inline backtick terms, fenced code blocks (with AST for typed blocks),
 and endpoint patterns.
 """
 
+from ctypes.wintypes import PINT
 import re
 import uuid
-from typing import Iterator, List, Dict, Any, Optional
+from typing import Iterator, List, Dict, Any, Optional, Tuple, Set
 from app.doc_extraction.classifier import classify_term
 
 
@@ -38,6 +39,7 @@ AST_SUPPORTED_LANGUAGES = {
     "go", "golang",
     "java",
     "ruby", "rb",
+    "jsx", "tsx",
 }
 
 # --- Term filtering ---
@@ -49,7 +51,7 @@ NOISE_TERMS = {
     "json", "xml", "html", "css", "yaml", "toml",
     "utf-8", "utf8", "ascii",
     "ok", "error", "success", "fail", "warning",
-    "todo", "fixme", "hack", "note",
+    "fixme", "hack", "note",
     "e.g.", "i.e.", "etc.",
 }
 
@@ -77,6 +79,7 @@ SUPPORTED_LANGUAGES = {
     "go", "golang",
     "java",
     "ruby", "rb",
+    "jsx", "tsx",
 }
 
 # Dict representing a single extracted doc reference
@@ -199,6 +202,7 @@ def _normalize_ts_language(lang: str) -> str:
     mapping = {
         "ts": "typescript", "js": "javascript", "py": "python",
         "golang": "go", "rb": "ruby",
+        "jsx": "tsx", "tsx": "tsx"
     }
     return mapping.get(lang.lower(), lang.lower())
 
@@ -335,6 +339,14 @@ def _extract_code_block_with_ast(
                 func_node = node.child_by_field_name("function")
                 args_node = node.child_by_field_name("arguments")
 
+                # If function is complex (e.g. parenthesized arrow function IIFE), just process normally
+                if func_node and func_node.type not in (
+                    "identifier", "member_expression", "attribute", "selector_expression", "scoped_identifier"
+                ):
+                    for child in reversed(node.children):
+                        stack.append(child)
+                    continue
+
                 if func_node:
                     func_text = _node_text(func_node)
                     if args_node:
@@ -346,8 +358,19 @@ def _extract_code_block_with_ast(
 
                     term_line = line_offset + node.start_point[0]
                     # Use _emit_term_chain which splits the sequence automatically
-                    for ref in _emit_term_chain(clean_call, term_line, section_heading, surrounding_text, "code_block", seen):
-                        yield ref
+                    refs = _emit_term_chain(clean_call, term_line, section_heading, surrounding_text, "code_block", seen)
+                    if refs:
+                        parent_node = node.parent
+                        if parent_node and parent_node.type == "await_expression":
+                            parent_node = parent_node.parent
+                        
+                        if parent_node and parent_node.type in ("variable_declarator", "assignment_expression"):
+                            var_node = parent_node.child_by_field_name("name") or parent_node.child_by_field_name("left")
+                            if var_node:
+                                refs[-1]["variableName"] = _node_text(var_node).strip()
+                                
+                        for ref in refs:
+                            yield ref
 
                 if func_node:
                     visited.add(func_node.id)
@@ -400,11 +423,27 @@ def _extract_code_block_with_ast(
                                 ref["variableName"] = _node_text(var_node).strip()
                         yield ref
 
-            # --- Skip class/function declarations (we only want usage, not definitions) ---
-            elif node.type == "identifier" and node.parent:
-                if node.parent.type in ("class_declaration", "interface_declaration", "type_alias_declaration", "enum_declaration", "class_definition", "function_definition", "function_declaration"):
-                    _mark_subtree_visited(node, visited)
-                    continue
+            # --- Skip class/function declarations entirely except for their bodies ---
+            elif node.type in (
+                "class_declaration",
+                "interface_declaration",
+                "type_alias_declaration",
+                "enum_declaration",
+                "class_definition",
+                "function_definition",
+                "function_declaration",
+                "method_definition",
+                "arrow_function",
+            ):
+                body_node = node.child_by_field_name("body")
+                if not body_node:
+                    for child in node.children:
+                        if "block" in child.type or "body" in child.type:
+                            body_node = child
+                            break
+                if body_node:
+                    stack.append(body_node)
+                continue
 
             for child in reversed(node.children):
                 stack.append(child)
@@ -484,7 +523,7 @@ def _extract_code_block_with_regex(
 
 # ==================== Main extraction function ====================
 
-def _build_skip_zones(content: str) -> list[tuple[int, int]]:
+def _build_skip_zones(content: str) -> List[Tuple[int, int]]:
     """
     Pre-scan fenced code blocks to find skip zones.
     A skip zone starts after an unsupported-language block ends and
@@ -502,13 +541,13 @@ def _build_skip_zones(content: str) -> list[tuple[int, int]]:
             "is_supported": language in SUPPORTED_LANGUAGES or language == "",
         })
 
-    skip_zones: list[tuple[int, int]] = []
+    skip_zones: List[Tuple[int, int]] = []
     i = 0
     while i < len(blocks):
         block = blocks[i]
         if not block["is_supported"] and block["language"] != "":
-            # Unsupported block found — start a skip zone after it
-            zone_start = block["end"]
+            # Unsupported block found — start a skip zone from its start
+            zone_start = block["start"]
 
             # Find the next supported block to end the skip zone
             zone_end = len(content)  # Default: until EOF
@@ -524,7 +563,7 @@ def _build_skip_zones(content: str) -> list[tuple[int, int]]:
     return skip_zones
 
 
-def _in_skip_zone(offset: int, skip_zones: list[tuple[int, int]]) -> bool:
+def _in_skip_zone(offset: int, skip_zones: List[Tuple[int, int]]) -> bool:
     """Check if a character offset falls within any skip zone."""
     for zone_start, zone_end in skip_zones:
         if zone_start <= offset < zone_end:
@@ -600,24 +639,30 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             local_candidates = [cand for cand in all_refs if cand["_id"] in local_map[sh]]
             
             resolved_class = None
+            resolved_kind = None
             # Search local
             for cand in local_candidates:
-                if cand.get("variableName") == r["rawText"]:
+                if cand.get("variableName") == r["rawText"] and r["rawText"] == r["firstSegment"]:
                     resolved_class = cand["rawText"]
+                    resolved_kind = cand['probableKind']
                     break
             
             # Search global if not found
             if not resolved_class:
                 for cand in all_refs:
-                    if cand.get("variableName") == r["rawText"]:
+                    if cand.get("variableName") == r["rawText"] and r["rawText"] == r["firstSegment"]:
                         resolved_class = cand["rawText"]
+                        resolved_kind = cand['probableKind']
                         break
             
             if resolved_class:
                 r["rawText"] = resolved_class
-                r["probableKind"] = "type_like" 
-            else:
-                r["probableKind"] = "accessor"
+                r["probableKind"] = resolved_kind 
+            # else:
+            #     r["probableKind"] = "accessor"
+
+    # Sort references by line number to ensure chronological output in JSON
+    all_refs.sort(key=lambda x: x["lineStart"])
 
     # Assign contexts to each ref
     for r in all_refs:

@@ -20,7 +20,7 @@ run_pipeline.py
 resolution_report.txt
 test.md
 test-src.ts
-
+ground_truth.json
 
 # Virtual environments
 .venv
