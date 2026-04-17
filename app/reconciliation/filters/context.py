@@ -39,7 +39,14 @@ def filter_by_context(
         return candidates, False
 
     probable_kind = ref.get("probableKind")
-    term_parent = ref.get("parent", "")
+
+    # Resolve parent ID to raw text (parent is a UUID, not a name)
+    parent_id = ref.get("parent")
+    term_parent = ""
+    if parent_id:
+        parent_ref = doc_refs_by_id.get(parent_id)
+        if parent_ref:
+            term_parent = parent_ref.get("rawText", "")
     
     if probable_kind not in ("accessor", "callable", "unknown"):
         return candidates, False
@@ -67,9 +74,12 @@ def filter_by_context(
             name = context_ref.get("rawText")
             if not name: continue
             
-            # Find entities in all_entities_map mapping to this name natively
+            # Find entities in all_entities_map matching this name by entity name or alias
             for entity in all_entities_map.values():
-                if entity.get("name") == name and entity.get("type") == "class":
+                if entity.get("type") == "class" and (
+                    entity.get("name") == name
+                    or name in entity.get("aliases", [])
+                ):
                     context_class_entities.append(entity)
         
         # 1. Context Filter (Matches Context Class directly)
@@ -98,12 +108,53 @@ def filter_by_context(
                 matched = [c for c in candidates if c.parent_name == desc_name]
                 if matched: return matched, True
 
-    # 4. Fallback: Context Name Similarity for sub-accessors and language ambigious static members e.g ketchen.list() vs Kitchen.list()
+    # 4. Fallback: Context Name Similarity
+    # Handles two cases the exact context filters (1-3) can't resolve:
+    # a) Nested accessor fields in code chains (e.g. client.auth.invoke() — matches
+    #    "auth" to parent class "AuthClient" via substring similarity or accessor signature)
+    # b) Misspelled/ambiguous class names in docs (e.g. Ketchen.list() vs Kitchen.list())
     ranked = []
     max_score = 0.0
+
+    # Pre-compute: if term_parent matches an accessor entity, get the class it instantiates (via signature)
+    # e.g. accessor "workflow" has signature "StateGraph" → resolves workflow.addNode() to StateGraph.addNode()
+    accessor_target_class = None
+    if term_parent:
+        for e in all_entities_map.values():
+            if e.get("type") == "accessor" and e.get("name") == term_parent:
+                accessor_target_class = e.get("signature")
+                break
+
     for c in candidates:
         if not c.parent_name: continue
-        score = _compute_name_similarity(term_parent, c.parent_name)
+
+        # Type-based resolution: accessor signature matches candidate's parent class
+        if accessor_target_class and c.parent_name == accessor_target_class:
+            score = 1.0
+        else:
+            # Compute similarity against the parent class name
+            score = _compute_name_similarity(term_parent, c.parent_name)
+
+        # Also compute similarity against the parent's aliases (e.g. "auth" matches alias "AuthClient")
+        # Scope by filePath first to avoid cross-language ambiguity, then fall back to name-only
+        parent_entity = next(
+            (e for e in all_entities_map.values()
+             if e.get("name") == c.parent_name and e.get("type") == "class"
+             and e.get("filePath") == c.file_path),
+            None
+        )
+        if not parent_entity:
+            # Fallback: match by name only (cross-file parent)
+            parent_entity = next(
+                (e for e in all_entities_map.values()
+                 if e.get("name") == c.parent_name and e.get("type") == "class"),
+                None
+            )
+        if parent_entity:
+            for alias in parent_entity.get("aliases", []):
+                alias_score = _compute_name_similarity(term_parent, alias)
+                score = max(score, alias_score)
+
         if score > 0:
             ranked.append((score, c))
             max_score = max(max_score, score)

@@ -693,12 +693,13 @@ class TypeScriptExtractor(BaseExtractor):
                 "class_declaration", "interface_declaration",
                 "type_alias_declaration", "enum_declaration",
             ):
-                # Detached definition: only yield if it appears in exported_names
+                # Detached definition: only yield if the entity or its parent class is exported
                 for entity in _process_declaration(child):
                     if entity["name"] in exported_names:
                         yield entity
-                    # Child methods/accessors of unexported classes are skipped
-                    # because their parent class won't be yielded
+                    elif entity.get("parentName") and entity["parentName"] in exported_names:
+                        # Class members (methods, accessors) whose parent class is exported
+                        yield entity
 
         # Yield all alias records at the end
         yield from alias_records

@@ -20,6 +20,7 @@ run_pipeline.py
 resolution_report.txt
 test.md
 test-src.ts
+test-src.js
 ground_truth.json
 
 # Virtual environments

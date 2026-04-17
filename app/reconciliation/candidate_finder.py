@@ -108,6 +108,14 @@ class CandidateFinder:
                 self._name_to_entities[name] = []
             self._name_to_entities[name].append(entity)
 
+        # Build alias → entity mapping for alias-aware lookups
+        self._alias_to_entities: dict[str, list[dict]] = {}
+        for entity in entities:
+            for alias in entity.get("aliases", []):
+                if alias not in self._alias_to_entities:
+                    self._alias_to_entities[alias] = []
+                self._alias_to_entities[alias].append(entity)
+
         # Build normalized name → original names mapping for fuzzy matching
         self._normalized_to_names: dict[str, set[str]] = {}
         for name in self._name_to_entities:
@@ -115,6 +123,12 @@ class CandidateFinder:
             if norm not in self._normalized_to_names:
                 self._normalized_to_names[norm] = set()
             self._normalized_to_names[norm].add(name)
+        # Also index alias names for case-insensitive matching
+        for alias in self._alias_to_entities:
+            norm = _normalize_name(alias)
+            if norm not in self._normalized_to_names:
+                self._normalized_to_names[norm] = set()
+            self._normalized_to_names[norm].add(alias)
 
         # Build Aho-Corasick automaton over all entity names
         all_names = list(self._name_to_entities.keys())
@@ -140,9 +154,17 @@ class CandidateFinder:
         candidates: list[Candidate] = []
         seen_ids: set[str] = set()
 
-        # --- Stage 1: Exact match ---
+        # --- Stage 1: Exact match (by entity name, then by alias name) ---
         exact_entities = self._name_to_entities.get(base_name, [])
         for entity in exact_entities:
+            eid = str(entity["_id"])
+            if eid not in seen_ids:
+                seen_ids.add(eid)
+                candidates.append(self._make_candidate(entity, "exact", 0))
+
+        # Also check alias names for exact match
+        alias_entities = self._alias_to_entities.get(base_name, [])
+        for entity in alias_entities:
             eid = str(entity["_id"])
             if eid not in seen_ids:
                 seen_ids.add(eid)
@@ -155,7 +177,14 @@ class CandidateFinder:
             for name in matching_names:
                 if name == base_name:
                     continue  # Already checked in Stage 1
+                # Look up by entity name
                 for entity in self._name_to_entities.get(name, []):
+                    eid = str(entity["_id"])
+                    if eid not in seen_ids:
+                        seen_ids.add(eid)
+                        candidates.append(self._make_candidate(entity, "exact", 0))
+                # Also look up by alias name
+                for entity in self._alias_to_entities.get(name, []):
                     eid = str(entity["_id"])
                     if eid not in seen_ids:
                         seen_ids.add(eid)
@@ -184,6 +213,11 @@ class CandidateFinder:
                 if c.parent_name and (
                     c.parent_name == qualifier
                     or _normalize_name(c.parent_name) == _normalize_name(qualifier)
+                    # Also match if qualifier is an alias of the parent entity
+                    or any(
+                        qualifier in e.get("aliases", []) or _normalize_name(qualifier) in [_normalize_name(a) for a in e.get("aliases", [])]
+                        for e in self._name_to_entities.get(c.parent_name, [])
+                    )
                 )
             ]
             # Only narrow if the qualifier actually matched something
