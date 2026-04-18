@@ -133,6 +133,12 @@ async def run_scan(
         total_mappings = len(mappings)
         all_code_file_paths: list[str] = []
 
+        # Map extensions to language names internally
+        ext_to_lang = {
+            "ts": "javascript", "tsx": "javascript", "js": "javascript", "jsx": "javascript",
+            "py": "python", "go": "go", "java": "java", "rb": "ruby",
+        }
+
         for idx, mapping in enumerate(mappings):
             repo_full_name = mapping["codeRepoFullName"]
             repository_id = mapping["repositoryId"]
@@ -163,11 +169,15 @@ async def run_scan(
             for file_info in all_files:
                 file_path = file_info["path"]
                 content = file_info["content_bytes"]
+                
+                ext = file_path.rsplit(".", 1)[-1].lower() if "." in file_path else ""
+                file_lang = ext_to_lang.get(ext, "unknown")
 
                 for extractor in EXTRACTORS:
                     if extractor.can_handle(file_path):
                         try:
                             for record in extractor.extract(file_path, content):
+                                record["language"] = file_lang
                                 if record.get("type") == "alias":
                                     # Alias record — collect for post-processing
                                     aliases_for_repo.append(record)
@@ -186,28 +196,31 @@ async def run_scan(
             # ---- Alias Post-Processing ----
             # Resolve alias chains transitively and merge into entity dicts
             if aliases_for_repo and entities_for_repo:
-                # Build a name -> entity index for fast lookup
-                entity_by_name: dict[str, dict] = {}
+                # Build a (name, language) -> entity index for fast lookup
+                entity_by_name_lang: dict[tuple[str, str], dict] = {}
                 for ent in entities_for_repo:
-                    entity_by_name[ent["name"]] = ent
+                    lang = ent.get("language")
+                    entity_by_name_lang[(ent["name"], lang)] = ent
 
-                # Build alias graph: alias_name -> originalName
-                alias_graph: dict[str, str] = {}
+                # Build alias graph: (alias_name, language) -> originalName
+                alias_graph: dict[tuple[str, str], str] = {}
                 for alias in aliases_for_repo:
-                    alias_graph[alias["name"]] = alias["originalName"]
+                    lang = alias.get("language")
+                    alias_graph[(alias["name"], lang)] = alias["originalName"]
 
                 # Walk each alias chain to find the root entity
                 for alias in aliases_for_repo:
                     # Resolve transitively (max 10 hops to avoid infinite loops)
+                    lang = alias.get("language")
                     current = alias["originalName"]
                     for _ in range(10):
-                        if current in alias_graph and current not in entity_by_name:
-                            current = alias_graph[current]
+                        if (current, lang) in alias_graph and (current, lang) not in entity_by_name_lang:
+                            current = alias_graph[(current, lang)]
                         else:
                             break
 
                     # If the resolved name maps to a real entity, append alias
-                    target = entity_by_name.get(current)
+                    target = entity_by_name_lang.get((current, lang))
                     if target and target.get("type") in ("class", "function"):
                         alias_name = alias["name"]
                         if alias_name not in target.get("aliases", []):
