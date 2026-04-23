@@ -79,7 +79,8 @@ DocRefDict = Dict[str, Any]
 #   firstSegment: Optional[str],
 #   surroundingText: str,
 #   codeBlockLanguage: Optional[str],
-#   packageURI: Optional[str]
+#   packageURI: Optional[str],
+#   isDestructured: bool
 # }
 
 def _get_surrounding_text(content: str, start_idx: int, end_idx: int) -> str:
@@ -232,6 +233,7 @@ def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], 
         "surroundingText": surrounding_text,
         "codeBlockLanguage": None,
         "packageURI": imported_names.get(base_raw),
+        "isDestructured": False,
     }
 
 def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None) -> List[DocRefDict]:
@@ -283,6 +285,7 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             "surroundingText": surrounding_text,
             "codeBlockLanguage": None,
             "packageURI": imported_names.get(base_part),
+            "isDestructured": False,
         }
         refs.append(ref)
         parent_id = term_id
@@ -555,6 +558,7 @@ def _extract_code_block_with_ast(
                                     varnames = _extract_identifiers_from_pattern(var_node)
                                     if varnames:
                                         refs[-1]["variableName"] = ",".join(varnames)
+                                        refs[-1]["isDestructured"] = True
                                 else:
                                     refs[-1]["variableName"] = _node_text(var_node).strip()
                                 
@@ -613,6 +617,7 @@ def _extract_code_block_with_ast(
                                     varnames = _extract_identifiers_from_pattern(var_node)
                                     if varnames:
                                         ref["variableName"] = ",".join(varnames)
+                                        ref["isDestructured"] = True
                                 else:
                                     ref["variableName"] = _node_text(var_node).strip()
                         yield ref
@@ -856,30 +861,43 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             resolved_class = None
             resolved_kind = None
             resolved_pkg = None
+            resolved_parent = None
             # Search local
             for cand in local_candidates:
                 varnames = (cand.get("variableName") or "").split(",")
                 if r["rawText"] in [v.strip() for v in varnames] and r["rawText"] == r["firstSegment"]:
-                    resolved_class = cand["rawText"]
-                    resolved_kind = cand['probableKind']
+                    if not cand.get("isDestructured"):
+                        resolved_class = cand["rawText"]
+                        resolved_kind = cand['probableKind']
+                        resolved_parent = cand["parent"]
+                    else:
+                        resolved_parent = cand["_id"]
                     resolved_pkg = cand.get("packageURI")
                     break
             
             # Search global if not found
-            if not resolved_class:
+            if not resolved_class and not resolved_pkg:
                 for cand in all_refs:
                     varnames = (cand.get("variableName") or "").split(",")
                     if r["rawText"] in [v.strip() for v in varnames] and r["rawText"] == r["firstSegment"]:
-                        resolved_class = cand["rawText"]
-                        resolved_kind = cand['probableKind']
+                        if not cand.get("isDestructured"):
+                            resolved_class = cand["rawText"]
+                            resolved_kind = cand['probableKind']
+                            resolved_parent = cand["parent"]
+                        else:
+                            resolved_parent = cand["_id"]
                         resolved_pkg = cand.get("packageURI")
                         break
             
             if resolved_class:
                 r["rawText"] = resolved_class
                 r["probableKind"] = resolved_kind
-                if resolved_pkg and r.get("extractionSource") == "code_block":
-                    r["packageURI"] = resolved_pkg 
+            
+            if resolved_parent:
+                r["parent"] = resolved_parent
+            
+            if resolved_pkg and r.get("extractionSource") == "code_block":
+                r["packageURI"] = resolved_pkg 
             # else:
             #     r["probableKind"] = "accessor"
     # Propagate packageURI from parent references to their children (Chain Inheritance)
