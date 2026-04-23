@@ -1,0 +1,56 @@
+"""
+Global constants shared across the application.
+"""
+
+# Normalized language mapping for extracted entities and code blocks.
+# Maps file extensions and aliases to the canonical language name.
+LANGUAGE_MAPPING = {
+    "ts": "typescript",
+    "tsx": "typescript",
+    "js": "typescript",
+    "jsx": "typescript",
+    "py": "python",
+    "go": "go",
+    "golang": "go",
+    "java": "java",
+    "rb": "ruby",
+}
+
+# Maps known frameworks to their base language parsers
+FRAMEWORK_MAPPING = {
+    "react": "tsx",
+    "vue": "tsx",
+    "angular": "typescript",
+    "svelte": "tsx",
+    "next": "tsx",
+    "nextjs": "tsx",
+    "express": "typescript",
+    "django": "python",
+    "flask": "python",
+    "fastapi": "python",
+    "spring": "java",
+    "springboot": "java",
+    "rails": "ruby",
+    "gin": "go",
+    "fiber": "go"
+}
+
+# Languages that Tree-sitter can parse for AST-based code block extraction
+AST_SUPPORTED_LANGUAGES = {
+    "typescript", "ts", "javascript", "js",
+    "python", "py",
+    "go", "golang",
+    "java",
+    "ruby", "rb",
+    "jsx", "tsx",
+} | set(FRAMEWORK_MAPPING.keys())
+
+# Languages we have code entity extractors for (skip all others)
+SUPPORTED_LANGUAGES = {
+    "typescript", "ts", "javascript", "js",
+    "python", "py",
+    "go", "golang",
+    "java",
+    "ruby", "rb",
+    "jsx", "tsx",
+} | set(FRAMEWORK_MAPPING.keys())

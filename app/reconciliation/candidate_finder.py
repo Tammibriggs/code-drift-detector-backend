@@ -170,59 +170,59 @@ class CandidateFinder:
                 seen_ids.add(eid)
                 candidates.append(self._make_candidate(entity, "exact", 0))
 
-        # --- Stage 2: Case-insensitive exact match ---
-        if not candidates:
-            norm = _normalize_name(base_name)
-            matching_names = self._normalized_to_names.get(norm, set())
-            for name in matching_names:
-                if name == base_name:
-                    continue  # Already checked in Stage 1
-                # Look up by entity name
-                for entity in self._name_to_entities.get(name, []):
-                    eid = str(entity["_id"])
-                    if eid not in seen_ids:
-                        seen_ids.add(eid)
-                        candidates.append(self._make_candidate(entity, "exact", 0))
-                # Also look up by alias name
-                for entity in self._alias_to_entities.get(name, []):
-                    eid = str(entity["_id"])
-                    if eid not in seen_ids:
-                        seen_ids.add(eid)
-                        candidates.append(self._make_candidate(entity, "exact", 0))
+        # # --- Stage 2: Case-insensitive exact match ---
+        # if not candidates:
+        #     norm = _normalize_name(base_name)
+        #     matching_names = self._normalized_to_names.get(norm, set())
+        #     for name in matching_names:
+        #         if name == base_name:
+        #             continue  # Already checked in Stage 1
+        #         # Look up by entity name
+        #         for entity in self._name_to_entities.get(name, []):
+        #             eid = str(entity["_id"])
+        #             if eid not in seen_ids:
+        #                 seen_ids.add(eid)
+        #                 candidates.append(self._make_candidate(entity, "exact", 0))
+        #         # Also look up by alias name
+        #         for entity in self._alias_to_entities.get(name, []):
+        #             eid = str(entity["_id"])
+        #             if eid not in seen_ids:
+        #                 seen_ids.add(eid)
+        #                 candidates.append(self._make_candidate(entity, "exact", 0))
 
-        # --- Stage 3: Fuzzy match (only if exact match found 0 candidates) ---
-        if not candidates and len(base_name) >= MIN_FUZZY_TERM_LENGTH:
-            norm_term = _normalize_name(base_name)
-            for norm_name in self._all_normalized:
-                dist = Levenshtein.distance(norm_term, norm_name)
-                if 0 < dist <= MAX_LEVENSHTEIN_DISTANCE:
-                    original_names = self._normalized_to_names[norm_name]
-                    for name in original_names:
-                        for entity in self._name_to_entities.get(name, []):
-                            eid = str(entity["_id"])
-                            if eid not in seen_ids:
-                                seen_ids.add(eid)
-                                candidates.append(
-                                    self._make_candidate(entity, "fuzzy", dist)
-                                )
+        # # --- Stage 3: Fuzzy match (only if exact match found 0 candidates) ---
+        # if not candidates and len(base_name) >= MIN_FUZZY_TERM_LENGTH:
+        #     norm_term = _normalize_name(base_name)
+        #     for norm_name in self._all_normalized:
+        #         dist = Levenshtein.distance(norm_term, norm_name)
+        #         if 0 < dist <= MAX_LEVENSHTEIN_DISTANCE:
+        #             original_names = self._normalized_to_names[norm_name]
+        #             for name in original_names:
+        #                 for entity in self._name_to_entities.get(name, []):
+        #                     eid = str(entity["_id"])
+        #                     if eid not in seen_ids:
+        #                         seen_ids.add(eid)
+        #                         candidates.append(
+        #                             self._make_candidate(entity, "fuzzy", dist)
+        #                         )
 
-        # --- Pre-filter by qualifier if available ---
-        if qualifier and len(candidates) > 1:
-            qualified = [
-                c for c in candidates
-                if c.parent_name and (
-                    c.parent_name == qualifier
-                    or _normalize_name(c.parent_name) == _normalize_name(qualifier)
-                    # Also match if qualifier is an alias of the parent entity
-                    or any(
-                        qualifier in e.get("aliases", []) or _normalize_name(qualifier) in [_normalize_name(a) for a in e.get("aliases", [])]
-                        for e in self._name_to_entities.get(c.parent_name, [])
-                    )
-                )
-            ]
-            # Only narrow if the qualifier actually matched something
-            if qualified:
-                candidates = qualified
+        # # --- Pre-filter by qualifier if available ---
+        # if qualifier and len(candidates) > 1:
+        #     qualified = [
+        #         c for c in candidates
+        #         if c.parent_name and (
+        #             c.parent_name == qualifier
+        #             or _normalize_name(c.parent_name) == _normalize_name(qualifier)
+        #             # Also match if qualifier is an alias of the parent entity
+        #             or any(
+        #                 qualifier in e.get("aliases", []) or _normalize_name(qualifier) in [_normalize_name(a) for a in e.get("aliases", [])]
+        #                 for e in self._name_to_entities.get(c.parent_name, [])
+        #             )
+        #         )
+        #     ]
+        #     # Only narrow if the qualifier actually matched something
+        #     if qualified:
+        #         candidates = qualified
 
         # Sort: exact before fuzzy, then by edit distance
         candidates.sort(key=lambda c: (0 if c.match_type == "exact" else 1, c.edit_distance))

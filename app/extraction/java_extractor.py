@@ -297,10 +297,21 @@ class JavaExtractor(BaseExtractor):
         """Parse a Java file and yield all public code entities."""
         tree = self._parser.parse(source_bytes)
         root = tree.root_node
+        
+        # In Java, the import URI is determined by the 'package' declaration
+        package_uri = None
+        for child in root.children:
+            if child.type == "package_declaration":
+                for node in child.children:
+                    if node.type in ("scoped_identifier", "identifier"):
+                        package_uri = self._get_node_text(node, source_bytes)
+                        break
 
         # Walk through program children to find top-level declarations
         for child in root.children:
-            yield from self._extract_declaration(child, file_path, source_bytes)
+            for entity in self._extract_declaration(child, file_path, source_bytes):
+                entity["packageURI"] = package_uri
+                yield entity
 
     def _extract_declaration(
         self, node, file_path: str, source_bytes: bytes

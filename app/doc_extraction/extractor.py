@@ -5,11 +5,11 @@ Handles inline backtick terms, fenced code blocks (with AST for typed blocks),
 and endpoint patterns.
 """
 
-from ctypes.wintypes import PINT
 import re
 import uuid
 from typing import Iterator, List, Dict, Any, Optional, Tuple, Set
 from app.doc_extraction.classifier import classify_term
+from app.constants import LANGUAGE_MAPPING, AST_SUPPORTED_LANGUAGES, SUPPORTED_LANGUAGES, FRAMEWORK_MAPPING
 
 
 # --- Regex patterns for extracting code-like terms from Markdown ---
@@ -17,11 +17,12 @@ from app.doc_extraction.classifier import classify_term
 # Inline backtick: `term` (non-greedy, single backtick only)
 INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\n]+?)`(?!`)")
 
-# Fenced code block: ```lang\ncode\n``` (captures language tag and body)
 FENCED_BLOCK_RE = re.compile(
-    r"^```(\w*)\s*\n(.*?)^```",
+    r"^```([^\n]*)\n(.*?)^```",
     re.MULTILINE | re.DOTALL,
 )
+
+RE_SCRIPT = re.compile(r"<script[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 
 # Markdown heading pattern (ATX style: # Heading, ## Heading, etc.)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
@@ -31,16 +32,6 @@ MIN_TERM_LENGTH = 2
 
 # Maximum surrounding text context (~100 chars before + ~100 chars after)
 SURROUNDING_TEXT_RADIUS = 100
-
-# Languages that Tree-sitter can parse for AST-based code block extraction
-AST_SUPPORTED_LANGUAGES = {
-    "typescript", "ts", "javascript", "js",
-    "python", "py",
-    "go", "golang",
-    "java",
-    "ruby", "rb",
-    "jsx", "tsx",
-}
 
 # --- Term filtering ---
 
@@ -72,16 +63,6 @@ VALID_IDENTIFIER_RE = re.compile(
 FILE_PATH_RE = re.compile(r"^[\./].*\.\w{1,6}$")
 VERSION_RE = re.compile(r"^v?\d+\.\d+(\.\d+)?$")
 
-# Languages we have code entity extractors for (skip all others)
-SUPPORTED_LANGUAGES = {
-    "typescript", "ts", "javascript", "js",
-    "python", "py",
-    "go", "golang",
-    "java",
-    "ruby", "rb",
-    "jsx", "tsx",
-}
-
 # Dict representing a single extracted doc reference
 DocRefDict = Dict[str, Any]  
 # { 
@@ -95,7 +76,10 @@ DocRefDict = Dict[str, Any]
 #   parent: Optional[str],
 #   context: { "immediate": List[str], "local": List[str], "global": List[str] },
 #   variableName: Optional[str],
-#   surroundingText: str 
+#   firstSegment: Optional[str],
+#   surroundingText: str,
+#   codeBlockLanguage: Optional[str],
+#   packageURI: Optional[str]
 # }
 
 def _get_surrounding_text(content: str, start_idx: int, end_idx: int) -> str:
@@ -199,12 +183,14 @@ def _find_current_heading(content: str, char_offset: int) -> Optional[str]:
     return best_heading
 
 def _normalize_ts_language(lang: str) -> str:
+    lang = lang.lower()
+    lang = FRAMEWORK_MAPPING.get(lang, lang)
     mapping = {
         "ts": "typescript", "js": "javascript", "py": "python",
         "golang": "go", "rb": "ruby",
         "jsx": "tsx", "tsx": "tsx"
     }
-    return mapping.get(lang.lower(), lang.lower())
+    return mapping.get(lang, lang)
 
 def split_chain(text: str) -> List[str]:
     """Split dot-separated string into components, respecting parentheses."""
@@ -224,11 +210,13 @@ def split_chain(text: str) -> List[str]:
     parts.append("".join(current))
     return [p.strip() for p in parts if p.strip()]
 
-def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set) -> Optional[DocRefDict]:
+def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None) -> Optional[DocRefDict]:
+    if imported_names is None: imported_names = {}
     if raw_text in seen or _is_noise_term(raw_text):
         return None
     seen.add(raw_text)
     term_id = uuid.uuid4().hex
+    base_raw = raw_text.split('(')[0]
     return {
         "_id": term_id,
         "rawText": raw_text,
@@ -242,10 +230,13 @@ def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], 
         "variableName": None,
         "firstSegment": raw_text.split('.')[0] if '.' in raw_text else None,
         "surroundingText": surrounding_text,
+        "codeBlockLanguage": None,
+        "packageURI": imported_names.get(base_raw),
     }
 
-def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set) -> List[DocRefDict]:
+def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None) -> List[DocRefDict]:
     """Splits a member access string into multiple terms forming a term list."""
+    if imported_names is None: imported_names = {}
     parts = split_chain(chain_text)
     refs = []
     parent_id = None
@@ -264,15 +255,19 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
         chain_ids.append(term_id)
 
         # Determine probableKind based on position in chain
-        if is_last and "(" in part:
+        if "(" in part:
             kind = "callable"
-        elif i == 0 and part[0].islower() and "(" not in part:
+        elif i == 0 and part[0].islower():
             kind = "unknown" # Potentially a variable to be resolved
-        elif i > 0 and not (is_last and "(" in part):
+        elif i > 0 and not is_last:
             kind = "accessor"
+        elif is_last and i > 0:
+            kind = "field"
         else:
             kind = classify_term(part)
 
+        base_part = part.split('(')[0]
+        
         ref = {
             "_id": term_id,
             "rawText": part,
@@ -286,6 +281,8 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             "variableName": None,
             "firstSegment": first_segment,
             "surroundingText": surrounding_text,
+            "codeBlockLanguage": None,
+            "packageURI": imported_names.get(base_part),
         }
         refs.append(ref)
         parent_id = term_id
@@ -301,6 +298,155 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
 
 # ==================== AST-based code block extraction ====================
 
+def _extract_imports(root_node, source_bytes: bytes, language: str) -> dict:
+    imported_names = {}
+    code_text = source_bytes.decode("utf-8", errors="replace")
+
+    # Pre-process script tags for Vue/Svelte if language is TSX/JSX
+    if language in ("tsx", "jsx", "typescript", "ts") and "<script" in code_text.lower():
+        for match in RE_SCRIPT.finditer(code_text):
+            inner_code = match.group(1)
+            if inner_code.strip():
+                # Re-parse inner content as TypeScript
+                try:
+                    from tree_sitter_languages import get_parser as _get_parser
+                    _ts_parser = _get_parser("typescript")
+                    _inner_bytes = inner_code.encode("utf-8")
+                    _inner_tree = _ts_parser.parse(_inner_bytes)
+                    _inner_imports = _extract_imports(_inner_tree.root_node, _inner_bytes, "typescript")
+                    imported_names.update(_inner_imports)
+                except Exception:
+                    pass
+        # Strip script tags from code_text to avoid double processing or parse errors
+        code_text = RE_SCRIPT.sub(lambda m: " " * (m.end() - m.start()), code_text)
+        # Update source_bytes and we'll re-parse if needed? 
+        # Actually, the caller passed root_node which was already parsed.
+        # This is tricky because root_node is already bound to old bytes.
+        # But for _extract_ts_imports_from_nodes below, we only care about the nodes.
+
+    def _node_text(node):
+        # We must use the original source_bytes here if node belongs to original tree
+        # or the new bytes if we are in recursion.
+        # To be safe, _extract_imports should probably take code_text instead of source_bytes.
+        return source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace").strip()
+        
+    if language in ["typescript", "ts", "javascript", "js", "tsx", "jsx"]:
+        def _extract_ts_imports_from_nodes(nodes):
+            """Extract imports from a list of AST nodes, including from <script> JSX elements."""
+            for node in nodes:
+                if node.type == "import_statement":
+                    source_node = None
+                    for child in node.children:
+                        if child.type == "string":
+                            source_node = child
+                    if not source_node:
+                        continue
+                    pkg_uri = _node_text(source_node).strip("'\"")
+                    
+                    for child in node.children:
+                        if child.type == "import_clause":
+                            for sub in child.children:
+                                if sub.type == "identifier":
+                                    imported_names[_node_text(sub)] = pkg_uri
+                                elif sub.type == "namespace_import":
+                                    id_node = sub.child_by_field_name("alias") or sub.children[-1]
+                                    if id_node and id_node.type == "identifier":
+                                        imported_names[_node_text(id_node)] = pkg_uri
+                                elif sub.type == "named_imports":
+                                    for spec in sub.children:
+                                        if spec.type == "import_specifier":
+                                            alias_node = None
+                                            name_node = None
+                                            id_nodes = [c for c in spec.children if c.type == "identifier"]
+                                            if len(id_nodes) == 1:
+                                                name_node = id_nodes[0]
+                                            elif len(id_nodes) == 2:
+                                                name_node = id_nodes[0]
+                                                alias_node = id_nodes[1]
+                                                
+                                            if alias_node:
+                                                imported_names[_node_text(alias_node)] = pkg_uri
+                                            elif name_node:
+                                                imported_names[_node_text(name_node)] = pkg_uri
+                
+                # Skip jsx_element because we already handled <script> tags via regex above.
+                # Other JSX elements are ignored for import extraction.
+                pass
+
+        _extract_ts_imports_from_nodes(root_node.children)
+
+    elif language in ["python", "py"]:
+        for node in root_node.children:
+            if node.type == "import_from_statement":
+                module_nodes = [c for c in node.children if c.type == "dotted_name"]
+                if not module_nodes: continue
+                pkg_uri = _node_text(module_nodes[0])
+                for child in node.children:
+                    if child.type == "dotted_name" and child != module_nodes[0]:
+                        imported_names[_node_text(child)] = pkg_uri
+                    elif child.type == "aliased_import":
+                        alias_node = child.child_by_field_name("alias")
+                        if alias_node:
+                            imported_names[_node_text(alias_node)] = pkg_uri
+            elif node.type == "import_statement":
+                for child in node.children:
+                    if child.type == "dotted_name":
+                        pkg_uri = _node_text(child)
+                        imported_names[pkg_uri] = pkg_uri
+                        imported_names[pkg_uri.split(".")[0]] = pkg_uri
+                    elif child.type == "aliased_import":
+                        name_node = child.child_by_field_name("name") or child.children[0]
+                        alias_node = child.child_by_field_name("alias")
+                        if name_node and alias_node:
+                            imported_names[_node_text(alias_node)] = _node_text(name_node)
+    elif language in ["go", "golang"]:
+        for node in root_node.children:
+            if node.type == "import_declaration":
+                def _process_spec(spec):
+                    path_node = None
+                    alias_node = None
+                    for c in spec.children:
+                        if c.type in ["interpreted_string_literal", "raw_string_literal", "string_literal"]:
+                            path_node = c
+                        elif c.type == "package_identifier":
+                            alias_node = c
+                    if path_node:
+                        pkg_uri = _node_text(path_node).strip("'\"")
+                        if alias_node:
+                            imported_names[_node_text(alias_node)] = pkg_uri
+                        else:
+                            imported_names[pkg_uri.split("/")[-1]] = pkg_uri
+
+                for child in node.children:
+                    if child.type == "import_spec":
+                        _process_spec(child)
+                    elif child.type == "import_spec_list":
+                        for spec in child.children:
+                            if spec.type == "import_spec":
+                                _process_spec(spec)
+    elif language == "java":
+        for node in root_node.children:
+            if node.type == "import_declaration":
+                for child in node.children:
+                    if child.type == "scoped_identifier":
+                        pkg_uri = _node_text(child)
+                        imported_names[pkg_uri.split(".")[-1]] = pkg_uri
+    elif language in ["ruby", "rb"]:
+        for node in root_node.children:
+            if node.type == "call":
+                method_node = node.child_by_field_name("method")
+                if not method_node: continue
+                method_name = _node_text(method_node)
+                if method_name in ["require", "require_relative"]:
+                    args_node = node.child_by_field_name("arguments")
+                    if args_node:
+                        for arg in args_node.children:
+                            if arg.type == "string":
+                                pkg_uri_node = arg.child_by_field_name("content")
+                                if pkg_uri_node:
+                                    pass # Skipping direct URI assignment for Ruby for now
+    return imported_names
+
 def _extract_code_block_with_ast(
     code_body: str,
     language: str,
@@ -308,6 +454,22 @@ def _extract_code_block_with_ast(
     section_heading: Optional[str],
     surrounding_text: str,
 ) -> Iterator[DocRefDict]:
+    # Recursively handle <script> tags for frameworks using SFC (Vue, Svelte)
+    # We use regex because TSX parser is fragile inside script tags with generic types.
+    if language.lower() in ("tsx", "jsx", "vue", "svelte") and "<script" in code_body.lower():
+        for match in RE_SCRIPT.finditer(code_body):
+            inner_code = match.group(1)
+            if inner_code.strip():
+                # Calculate line offset for inner code
+                inner_start_line = code_body[:match.start(1)].count('\n')
+                # Recurse as pure TypeScript
+                yield from _extract_code_block_with_ast(
+                    inner_code, "typescript", line_offset + inner_start_line,
+                    section_heading, surrounding_text
+                )
+        # Strip script tags to avoid double processing in the main AST walk
+        code_body = RE_SCRIPT.sub(lambda m: " " * (m.end() - m.start()), code_body)
+
     try:
         from tree_sitter_languages import get_parser
         ts_lang = _normalize_ts_language(language)
@@ -319,7 +481,29 @@ def _extract_code_block_with_ast(
     tree = parser.parse(code_body.encode("utf-8"))
     root = tree.root_node
     source_bytes = code_body.encode("utf-8")
+    imported_names = _extract_imports(root, source_bytes, ts_lang)
     seen: set[str] = set()
+
+    def _extract_identifiers_from_pattern(node) -> List[str]:
+        """Extract all nested identifier names from a destructuring pattern (object/array)."""
+        ids = []
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            if n.type == "identifier":
+                ids.append(source_bytes[n.start_byte:n.end_byte].decode("utf-8", errors="replace").strip())
+            elif n.type in ("shorthand_property_identifier_pattern", "shorthand_property_identifier"):
+                ids.append(source_bytes[n.start_byte:n.end_byte].decode("utf-8", errors="replace").strip())
+            elif n.type == "pair_pattern":
+                val = n.child_by_field_name("value")
+                if val: stack.append(val)
+            elif n.type == "assignment_pattern":
+                left = n.child_by_field_name("left")
+                if left: stack.append(left)
+            else:
+                for child in reversed(n.children):
+                    stack.append(child)
+        return ids
 
     def _node_text(node) -> str:
         return source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
@@ -358,16 +542,21 @@ def _extract_code_block_with_ast(
 
                     term_line = line_offset + node.start_point[0]
                     # Use _emit_term_chain which splits the sequence automatically
-                    refs = _emit_term_chain(clean_call, term_line, section_heading, surrounding_text, "code_block", seen)
+                    refs = _emit_term_chain(clean_call, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
                     if refs:
                         parent_node = node.parent
                         if parent_node and parent_node.type == "await_expression":
                             parent_node = parent_node.parent
                         
-                        if parent_node and parent_node.type in ("variable_declarator", "assignment_expression"):
+                        if parent_node and parent_node.type in ("variable_declarator", "assignment_expression", "assignment", "short_var_declaration"):
                             var_node = parent_node.child_by_field_name("name") or parent_node.child_by_field_name("left")
                             if var_node:
-                                refs[-1]["variableName"] = _node_text(var_node).strip()
+                                if var_node.type in ("object_pattern", "array_pattern", "pattern_list"):
+                                    varnames = _extract_identifiers_from_pattern(var_node)
+                                    if varnames:
+                                        refs[-1]["variableName"] = ",".join(varnames)
+                                else:
+                                    refs[-1]["variableName"] = _node_text(var_node).strip()
                                 
                         for ref in refs:
                             yield ref
@@ -388,7 +577,7 @@ def _extract_code_block_with_ast(
                 if not is_call_function:
                     chain_text = _node_text(node)
                     term_line = line_offset + node.start_point[0]
-                    for ref in _emit_term_chain(chain_text, term_line, section_heading, surrounding_text, "code_block", seen):
+                    for ref in _emit_term_chain(chain_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names):
                         yield ref
                 _mark_subtree_visited(node, visited)
                 continue
@@ -399,7 +588,7 @@ def _extract_code_block_with_ast(
                 base_type = type_text.split("<")[0].strip() if "<" in type_text else type_text
                 if base_type and base_type[0].isupper():
                     term_line = line_offset + node.start_point[0]
-                    ref = _emit_base(base_type, term_line, section_heading, surrounding_text, "code_block", seen)
+                    ref = _emit_base(base_type, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
                     if ref: yield ref
 
             # --- New expressions: new ClassName(...) with variable capture ---
@@ -413,16 +602,30 @@ def _extract_code_block_with_ast(
                 if constructor_node:
                     class_name = _node_text(constructor_node)
                     term_line = line_offset + node.start_point[0]
-                    ref = _emit_base(class_name, term_line, section_heading, surrounding_text, "code_block", seen)
+                    ref = _emit_base(class_name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
                     if ref:
                         # Find assignment left side
                         parent_node = node.parent
-                        if parent_node and parent_node.type in ("variable_declarator", "assignment_expression"):
+                        if parent_node and parent_node.type in ("variable_declarator", "assignment_expression", "assignment", "short_var_declaration"):
                             var_node = parent_node.child_by_field_name("name") or parent_node.child_by_field_name("left")
                             if var_node:
-                                ref["variableName"] = _node_text(var_node).strip()
+                                if var_node.type in ("object_pattern", "array_pattern", "pattern_list"):
+                                    varnames = _extract_identifiers_from_pattern(var_node)
+                                    if varnames:
+                                        ref["variableName"] = ",".join(varnames)
+                                else:
+                                    ref["variableName"] = _node_text(var_node).strip()
                         yield ref
 
+            # --- Skip script tags (already handled by regex extraction) ---
+            elif node.type == "jsx_element":
+                opening = node.children[0] if node.children and node.children[0].type == "jsx_opening_element" else None
+                if opening and len(opening.children) > 1:
+                    tag_name = _node_text(opening.children[1]).lower()
+                    if tag_name == "script":
+                        _mark_subtree_visited(node, visited)
+                        continue
+            
             # --- Skip class/function declarations entirely except for their bodies ---
             elif node.type in (
                 "class_declaration",
@@ -533,19 +736,20 @@ def _build_skip_zones(content: str) -> List[Tuple[int, int]]:
     # Collect all fenced blocks with their positions and language tags
     blocks = []
     for match in FENCED_BLOCK_RE.finditer(content):
-        language = (match.group(1) or "").lower()
+        tokens = [t.lower() for t in (match.group(1) or "").split()]
+        is_supported = not tokens or any(t in SUPPORTED_LANGUAGES for t in tokens)
         blocks.append({
-            "language": language,
             "start": match.start(),
             "end": match.end(),
-            "is_supported": language in SUPPORTED_LANGUAGES or language == "",
+            "is_supported": is_supported,
+            "raw_tags": tokens
         })
 
     skip_zones: List[Tuple[int, int]] = []
     i = 0
     while i < len(blocks):
         block = blocks[i]
-        if not block["is_supported"] and block["language"] != "":
+        if not block["is_supported"] and block["raw_tags"]:
             # Unsupported block found — start a skip zone from its start
             zone_start = block["start"]
 
@@ -585,18 +789,29 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
 
     # 1. Fenced code blocks — only extract from supported languages
     for match in FENCED_BLOCK_RE.finditer(content):
-        language = match.group(1) or ""
+        tokens = [t.lower() for t in (match.group(1) or "").split()]
         code_body = match.group(2)
         block_line = _get_line_number(content, match.start())
         section_heading = _find_current_heading(content, match.start())
         surrounding = _get_surrounding_text(content, match.start(), match.end())
 
         # Skip unsupported language code blocks
-        if language.lower() not in SUPPORTED_LANGUAGES and language != "":
+        if tokens and not any(t in SUPPORTED_LANGUAGES for t in tokens):
             continue
 
-        extractor = _extract_code_block_with_ast if language.lower() in AST_SUPPORTED_LANGUAGES else _extract_code_block_with_regex
-        for ref in extractor(code_body, language, block_line + 1, section_heading, surrounding):
+        # Find the first supported token as our language
+        lang = ""
+        for t in tokens:
+            if t in SUPPORTED_LANGUAGES:
+                lang = t
+                break
+
+        lang_canonical = FRAMEWORK_MAPPING.get(lang, lang) if lang else ""
+        display_lang = LANGUAGE_MAPPING.get(lang_canonical, lang_canonical) if lang_canonical else None
+
+        extractor = _extract_code_block_with_ast if lang_canonical in AST_SUPPORTED_LANGUAGES else _extract_code_block_with_regex
+        for ref in extractor(code_body, lang_canonical, block_line + 1, section_heading, surrounding):
+            ref["codeBlockLanguage"] = display_lang
             seen_terms.add(ref["rawText"])  # Prevent inline dupes
             all_refs.append(ref)
 
@@ -631,7 +846,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             local_map[sh] = []
         local_map[sh].append(r["_id"])
 
-    # Resolve variables to Type definitions (e.g. client -> Freeapiapp)
+    # Resolve variables to Type definitions or function call (e.g. client -> Freeapiapp, agent -> createAgent({ model, tools: []});)
     for r in all_refs:
         if r["probableKind"] == "unknown" and r["parent"] is None and r["rawText"][0].islower():
             # First term in a chain, lowercase — likely an instantiated variable
@@ -640,26 +855,46 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             
             resolved_class = None
             resolved_kind = None
+            resolved_pkg = None
             # Search local
             for cand in local_candidates:
-                if cand.get("variableName") == r["rawText"] and r["rawText"] == r["firstSegment"]:
+                varnames = (cand.get("variableName") or "").split(",")
+                if r["rawText"] in [v.strip() for v in varnames] and r["rawText"] == r["firstSegment"]:
                     resolved_class = cand["rawText"]
                     resolved_kind = cand['probableKind']
+                    resolved_pkg = cand.get("packageURI")
                     break
             
             # Search global if not found
             if not resolved_class:
                 for cand in all_refs:
-                    if cand.get("variableName") == r["rawText"] and r["rawText"] == r["firstSegment"]:
+                    varnames = (cand.get("variableName") or "").split(",")
+                    if r["rawText"] in [v.strip() for v in varnames] and r["rawText"] == r["firstSegment"]:
                         resolved_class = cand["rawText"]
                         resolved_kind = cand['probableKind']
+                        resolved_pkg = cand.get("packageURI")
                         break
             
             if resolved_class:
                 r["rawText"] = resolved_class
-                r["probableKind"] = resolved_kind 
+                r["probableKind"] = resolved_kind
+                if resolved_pkg and r.get("extractionSource") == "code_block":
+                    r["packageURI"] = resolved_pkg 
             # else:
             #     r["probableKind"] = "accessor"
+    # Propagate packageURI from parent references to their children (Chain Inheritance)
+    pkg_lookup = {r["_id"]: r.get("packageURI") for r in all_refs if r.get("packageURI")}
+    changed = True
+    while changed:
+        changed = False
+        for r in all_refs:
+            if r.get("extractionSource") == "code_block" and not r.get("packageURI") and r.get("parent"):
+                parent_pkg = pkg_lookup.get(r.get("parent"))
+                if parent_pkg:
+                    r["packageURI"] = parent_pkg
+                    pkg_lookup[r["_id"]] = parent_pkg
+                    changed = True
+
 
     # Sort references by line number to ensure chronological output in JSON
     all_refs.sort(key=lambda x: x["lineStart"])
