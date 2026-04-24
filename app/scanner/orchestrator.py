@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import re
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 from bson import ObjectId
@@ -339,6 +340,90 @@ async def run_scan(
 
         print(f"[Scan] Extracted {len(all_doc_refs)} doc references from {len(all_doc_pages)} pages")
         job["progress"] = 75
+
+        # ============================================================
+        # Cross-page Variable Resolution Pass
+        # Runs after all doc refs are collected across all pages.
+        # Finds unresolved firstSegment refs that have no matching
+        # variableName assignment on their own page, then searches globally
+        # for the most popular variableName match to resolve them.
+        # ============================================================
+
+        # Build a global index: variableName -> list of candidate refs that define it
+        global_var_index: dict[str, list[dict]] = {}
+        for ref in all_doc_refs:
+            var_str = ref.get("variableName") or ""
+            if not var_str:
+                continue
+            varnames = [v.strip() for v in var_str.split(",") if v.strip()]
+            for vn in varnames:
+                if vn not in global_var_index:
+                    global_var_index[vn] = []
+                global_var_index[vn].append(ref)
+
+        # Build per-page index: docPageId -> set of variableNames defined on that page
+        page_var_index: dict[str, set[str]] = {}
+        for ref in all_doc_refs:
+            page_id = str(ref.get("docPageId", ""))
+            var_str = ref.get("variableName") or ""
+            if not var_str:
+                continue
+            if page_id not in page_var_index:
+                page_var_index[page_id] = set()
+            for vn in (v.strip() for v in var_str.split(",") if v.strip()):
+                page_var_index[page_id].add(vn)
+
+        # Index refs by ID for O(1) parent resolution
+        refs_by_id = {r["_id"]: r for r in all_doc_refs}
+
+        for ref in all_doc_refs:
+            # Only consider unknown/lowercase first segments in chains
+            if ref.get("probableKind") != "unknown":
+                continue
+            if ref.get("parent") is not None:
+                continue
+            first_seg = ref.get("firstSegment") or ref.get("rawText")
+            if not first_seg or not first_seg[0].islower():
+                continue
+
+            # Check if this firstSegment is already resolved on the same page
+            page_id = str(ref.get("docPageId", ""))
+            if first_seg in (page_var_index.get(page_id) or set()):
+                continue  # Already resolved locally by extractor
+
+            # Search globally for most popular variableName match
+            candidates_global = global_var_index.get(first_seg, [])
+            if not candidates_global:
+                continue
+
+            # Pick the most popular — grouped by rawText + isDestructured,
+            # choose the combination that appears most across all pages
+            pop_counter: Counter[tuple] = Counter()
+            for cand in candidates_global:
+                key = (cand.get("rawText", ""), bool(cand.get("isDestructured")))
+                pop_counter[key] += 1
+
+            (popular_raw, is_destructured), _ = pop_counter.most_common(1)[0]
+            # Find the actual ref object for that popular match (pick first occurrence)
+            popular_ref = next(
+                (c for c in candidates_global
+                 if c.get("rawText") == popular_raw
+                 and bool(c.get("isDestructured")) == is_destructured),
+                None
+            )
+            if not popular_ref:
+                continue
+
+            if is_destructured:
+                # Destructured: don't change rawText, only update parent to point to the popular ref
+                ref["parent"] = popular_ref["_id"]
+            else:
+                # Non-destructured: update rawText and parent to match the popular ref
+                ref["rawText"] = popular_raw
+                ref["probableKind"] = popular_ref.get("probableKind", ref["probableKind"])
+                ref["parent"] = popular_ref["parent"]
+
+
 
         # ============================================================
         # PHASE 4: Reconciliation (progress 75% – 90%)

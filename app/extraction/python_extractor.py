@@ -206,14 +206,78 @@ class PythonExtractor(BaseExtractor):
         self, class_node, class_name: str, file_path: str, source_bytes: bytes
     ) -> Iterator[CodeEntityDict]:
         """
-        Extract sub-resource accessor fields from __init__ method.
-        Pattern: self.users = Users(self)  →  accessor field
+        Extract sub-resource accessor fields from a class body.
+        Handles three patterns:
+          Pattern A: auth: AuthClient (class-level type annotation, no value)
+          Pattern B: self.auth = create_auth() in __init__ where 'auth' has
+                     a class-level type hint (e.g. auth: AuthClient)
+          Pattern C: self.auth = AuthClient() or non-PascalCase call with no hint —
+                     tries to resolve return class from same-class method, else
+                     falls back to call text as signature
+        Uses seen_field_names to prevent duplicate accessor entries per field.
         """
         body = class_node.child_by_field_name("body")
         if not body:
             return
 
-        # Find the __init__ method
+        # Track extracted field names to prevent duplicates
+        seen_field_names: set[str] = set()
+
+        # Pass 1: Collect class-level type annotations (e.g. auth: AuthClient)
+        # These are either annotated_assignment nodes or expression_statement nodes
+        class_type_hints: dict[str, str] = {}  # field_name -> annotated type name
+        for child in body.children:
+            # Annotated assignment: auth: AuthClient  or  auth: AuthClient = ...
+            if child.type == "expression_statement":
+                for expr in child.children:
+                    if expr.type == "assignment":
+                        # Could be auth: AuthClient = ...  (typed assignment)
+                        left = expr.child_by_field_name("left")
+                        type_node = None
+                        for c in expr.children:
+                            if c.type == "type":
+                                type_node = c
+                                break
+                        if left and type_node:
+                            left_text = self._get_node_text(left, source_bytes)
+                            if not left_text.startswith("_"):
+                                type_text = self._get_node_text(type_node, source_bytes).lstrip(": ").strip()
+                                base = type_text.split("[")[0].strip()
+                                if base and base[0].isupper():
+                                    class_type_hints[left_text] = base
+
+            elif child.type == "annotated_assignment":
+                # auth: AuthClient  or  auth: AuthClient = value
+                name_node = child.child_by_field_name("left")
+                type_node = child.child_by_field_name("annotation")
+                if name_node and type_node:
+                    field_name = self._get_node_text(name_node, source_bytes)
+                    if not field_name.startswith("_"):
+                        type_text = self._get_node_text(type_node, source_bytes).lstrip(": ").strip()
+                        base = type_text.split("[")[0].strip()
+                        if base and base[0].isupper():
+                            class_type_hints[field_name] = base
+
+        # Pattern A: yield accessors from type annotations that have no assignment
+        # (pure declaration like `auth: AuthClient;`)
+        for field_name, type_name in class_type_hints.items():
+            if field_name not in seen_field_names:
+                seen_field_names.add(field_name)
+                yield {
+                    "name": field_name,
+                    "type": "accessor",
+                    "filePath": file_path,
+                    "lineStart": 0,  # Will be refined in Pass 2 if assignment found
+                    "lineEnd": 0,
+                    "signature": type_name,
+                    "parentName": class_name,
+                    "isExported": True,
+                    "isSupportingType": False,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                }
+
+        # Pass 2: Find the __init__ method and process assignments
         init_method = None
         for child in body.children:
             if child.type == "function_definition":
@@ -251,25 +315,43 @@ class PythonExtractor(BaseExtractor):
                     continue
                 field_name = left_text[5:]  # Strip "self."
 
-                # Right side must be a call expression (ClassName(...))
-                if right.type != "call":
-                    continue
-
-                # Get the class being instantiated
-                func_node = right.child_by_field_name("function")
-                if not func_node:
-                    continue
-                instantiated_class = self._get_node_text(func_node, source_bytes)
-
-                # Must be PascalCase (a class instantiation, not a function call)
-                base_name = instantiated_class.split(".")[-1] if "." in instantiated_class else instantiated_class
-                if not base_name or not base_name[0].isupper():
-                    continue
-
                 # Skip internal field names
                 if field_name.startswith("_"):
                     continue
 
+                # Skip duplicates
+                if field_name in seen_field_names:
+                    continue
+
+                # Right side must be a call
+                if right.type != "call":
+                    continue
+
+                func_node = right.child_by_field_name("function")
+                if not func_node:
+                    continue
+
+                instantiated_class = self._get_node_text(func_node, source_bytes)
+                base_name = instantiated_class.split(".")[-1] if "." in instantiated_class else instantiated_class
+
+                if base_name and base_name[0].isupper():
+                    # Original pattern: direct class instantiation
+                    pass
+                elif field_name in class_type_hints:
+                    # Pattern B: function call RHS but field has class-level type hint
+                    base_name = class_type_hints[field_name]
+                else:
+                    # Pattern C: try to resolve return type from same-class method
+                    resolved = self._resolve_method_return_class(
+                        body, base_name, source_bytes
+                    )
+                    if resolved:
+                        base_name = resolved
+                    else:
+                        # Fallback: use full function call text as signature
+                        base_name = instantiated_class
+
+                seen_field_names.add(field_name)
                 yield {
                     "name": field_name,
                     "type": "accessor",
@@ -283,6 +365,31 @@ class PythonExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                 }
+
+    def _resolve_method_return_class(
+        self, class_body_node, method_name: str, source_bytes: bytes
+    ) -> str:
+        """
+        Try to resolve the return class of a same-class method by checking
+        its return type annotation.
+        Returns the resolved class name, or empty string if not found.
+        """
+        for child in class_body_node.children:
+            if child.type != "function_definition":
+                continue
+            name_node = child.child_by_field_name("name")
+            if not name_node:
+                continue
+            if self._get_node_text(name_node, source_bytes) != method_name:
+                continue
+            # Found the method — check return type annotation
+            return_type = child.child_by_field_name("return_type")
+            if return_type:
+                type_text = self._get_node_text(return_type, source_bytes).lstrip("-> ").strip()
+                base = type_text.split("[")[0].strip()
+                if base and base[0].isupper():
+                    return base
+        return ""
 
     def _get_decorators(self, node, source_bytes: bytes) -> list[str]:
         """Get all decorator names applied to a function or class."""

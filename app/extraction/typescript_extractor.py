@@ -200,13 +200,65 @@ class TypeScriptExtractor(BaseExtractor):
                                 heritage.append(name)
         return heritage
 
+    def _extract_type_name_from_annotation(self, node, source_bytes: bytes) -> str:
+        """
+        Extract the base class/type name from a type_annotation node.
+        Handles generics (e.g. Promise<AuthClient> -> AuthClient),
+        member expressions (API.KitchenSink -> KitchenSink), and union types.
+        Returns the first PascalCase type found, or empty string.
+        """
+        text = self._get_node_text(node, source_bytes).lstrip(": ").strip()
+        # Strip generics: take the outermost base type before '<'
+        base = text.split("<")[0].strip()
+        # Strip namespace prefix: API.KitchenSink -> KitchenSink
+        base = base.split(".")[-1].strip()
+        # Only return if it looks like a class name (PascalCase)
+        if base and base[0].isupper():
+            return base
+        return ""
+
+    def _resolve_method_return_class(
+        self, class_node, method_name: str, source_bytes: bytes
+    ) -> str:
+        """
+        Try to resolve the return class of a same-class private method.
+        Looks for a method with the given name and checks its return type annotation.
+        Returns the resolved class name, or empty string if not found.
+        """
+        body = None
+        for child in class_node.children:
+            if child.type == "class_body":
+                body = child
+                break
+        if not body:
+            return ""
+
+        for member in body.children:
+            if member.type not in ("method_definition", "public_method_definition"):
+                continue
+            name_node = member.child_by_field_name("name")
+            if not name_node:
+                continue
+            if self._get_node_text(name_node, source_bytes) != method_name:
+                continue
+            # Found the method — look for return type annotation
+            for child in member.children:
+                if child.type == "type_annotation":
+                    return self._extract_type_name_from_annotation(child, source_bytes)
+        return ""
+
     def _extract_class_accessors(
         self, class_node, class_name: str, file_path: str, source_bytes: bytes
     ) -> Iterator[CodeEntityDict]:
         """
         Extract sub-resource accessor fields from a class body.
-        These are public fields that instantiate another class via 'new ClassName(...)'.
-        E.g.: kitchenSink: API.KitchenSink = new API.KitchenSink(this);
+        Handles three patterns:
+          Pattern A: auth: AuthClient;                  (type annotation, no value)
+          Pattern B: auth: AuthClient = createAuth()    (type annotation + call RHS)
+          Pattern C: auth = createAuth()                (call RHS, no type annotation)
+        For Pattern C, tries to resolve the return type from same-class method body.
+        Falls back to the call text as signature if unresolvable.
+        Uses seen_field_names to prevent duplicate accessor entries per field.
         """
         body = None
         for child in class_node.children:
@@ -217,19 +269,23 @@ class TypeScriptExtractor(BaseExtractor):
         if not body:
             return
 
+        # Track extracted field names to prevent duplicates across patterns
+        seen_field_names: set[str] = set()
+
         for member in body.children:
             # Look for public_field_definition or field_definition
             if member.type not in ("public_field_definition", "field_definition"):
                 continue
 
-            # Check if the field has a 'new' expression as its value
             name_node = member.child_by_field_name("name")
-            value_node = member.child_by_field_name("value")
-
-            if not name_node or not value_node:
+            if not name_node:
                 continue
 
             field_name = self._get_node_text(name_node, source_bytes)
+
+            # Skip already-yielded fields (duplicate prevention)
+            if field_name in seen_field_names:
+                continue
 
             # Skip private/protected fields
             is_private = False
@@ -242,23 +298,71 @@ class TypeScriptExtractor(BaseExtractor):
             if is_private:
                 continue
 
-            # Check if value is a 'new' expression
-            if value_node.type != "new_expression":
-                continue
+            value_node = member.child_by_field_name("value")
 
-            # Extract the class name being instantiated
-            instantiated_class = ""
-            for child in value_node.children:
-                if child.type in ("identifier", "type_identifier", "member_expression"):
-                    instantiated_class = self._get_node_text(child, source_bytes)
-                    # Strip namespace prefix for signature (API.KitchenSink -> KitchenSink)
-                    if "." in instantiated_class:
-                        instantiated_class = instantiated_class.split(".")[-1]
+            # Find type annotation node (if present)
+            type_annotation_node = None
+            for child in member.children:
+                if child.type == "type_annotation":
+                    type_annotation_node = child
                     break
+
+            instantiated_class = ""
+
+            if value_node and value_node.type == "new_expression":
+                # Original pattern: new ClassName(...)
+                for child in value_node.children:
+                    if child.type in ("identifier", "type_identifier", "member_expression"):
+                        instantiated_class = self._get_node_text(child, source_bytes)
+                        if "." in instantiated_class:
+                            instantiated_class = instantiated_class.split(".")[-1]
+                        break
+
+            elif type_annotation_node:
+                # Pattern A (no value) or Pattern B (function call RHS with type):
+                # Use the type annotation as the accessor's signature
+                instantiated_class = self._extract_type_name_from_annotation(
+                    type_annotation_node, source_bytes
+                )
+
+            elif value_node and value_node.type in (
+                "call_expression", "await_expression", "member_expression"
+            ):
+                # Pattern C: function call RHS, no type annotation
+                # Try to resolve the return class from a same-class method definition
+                call_node = value_node
+                if value_node.type == "await_expression":
+                    for child in value_node.children:
+                        if child.type == "call_expression":
+                            call_node = child
+                            break
+
+                method_name = ""
+                if call_node.type == "call_expression":
+                    func_node = call_node.child_by_field_name("function")
+                    if func_node:
+                        func_text = self._get_node_text(func_node, source_bytes)
+                        # Handle this._methodName(...) style calls
+                        if "." in func_text:
+                            method_name = func_text.split(".")[-1]
+                        else:
+                            method_name = func_text
+
+                if method_name:
+                    instantiated_class = self._resolve_method_return_class(
+                        class_node, method_name, source_bytes
+                    )
+
+                # Fallback: store the call expression text as signature
+                if not instantiated_class and call_node.type == "call_expression":
+                    func_node = call_node.child_by_field_name("function")
+                    if func_node:
+                        instantiated_class = self._get_node_text(func_node, source_bytes)
 
             if not instantiated_class:
                 continue
 
+            seen_field_names.add(field_name)
             yield {
                 "name": field_name,
                 "type": "accessor",

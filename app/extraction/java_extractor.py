@@ -182,10 +182,16 @@ class JavaExtractor(BaseExtractor):
         """
         Extract sub-resource accessor fields from a class body.
         Pattern: public final UsersService users = new UsersService(this);
+        Also handles method-call RHS (e.g. users = initUsers()) when the
+        field's declared type is explicitly available (Java always has explicit types).
+        Uses seen_field_names to prevent duplicate accessor entries per field.
         """
         body = class_node.child_by_field_name("body")
         if not body:
             return
+
+        # Track extracted field names to prevent duplicates
+        seen_field_names: set[str] = set()
 
         for member in body.children:
             if member.type != "field_declaration":
@@ -195,7 +201,7 @@ class JavaExtractor(BaseExtractor):
             if not self._is_public(member, source_bytes):
                 continue
 
-            # Get the field type
+            # Get the field type (always explicit in Java)
             field_type = None
             for child in member.children:
                 if child.type in (
@@ -208,7 +214,7 @@ class JavaExtractor(BaseExtractor):
             if not field_type:
                 continue
 
-            # Check for variable_declarator with a new expression
+            # Check for variable_declarator with a new or method-call expression
             for child in member.children:
                 if child.type != "variable_declarator":
                     continue
@@ -221,18 +227,22 @@ class JavaExtractor(BaseExtractor):
 
                 field_name = self._get_node_text(name_node, source_bytes)
 
-                # Check if value is an object_creation_expression (new ...)
-                if value_node.type != "object_creation_expression":
+                # Skip duplicates
+                if field_name in seen_field_names:
                     continue
 
-                # Extract the instantiated class name
+                # Accept new expressions and method invocations (factory methods)
+                if value_node.type not in ("object_creation_expression", "method_invocation"):
+                    continue
+
+                # Use the declared field type as signature (strip generics and namespaces)
                 instantiated = field_type
                 if "<" in instantiated:
                     instantiated = instantiated.split("<")[0].strip()
-                # For scoped types like com.example.Service, take last part
                 if "." in instantiated:
                     instantiated = instantiated.split(".")[-1]
 
+                seen_field_names.add(field_name)
                 yield {
                     "name": field_name,
                     "type": "accessor",
