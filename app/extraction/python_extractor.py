@@ -65,6 +65,13 @@ class PythonExtractor(BaseExtractor):
                         return True
         return False
 
+    def _extract_return_type(self, node, source_bytes: bytes) -> str | None:
+        """Extract the return type from a function/method definition if available."""
+        return_node = node.child_by_field_name("return_type")
+        if return_node:
+            return self._get_node_text(return_node, source_bytes).strip()
+        return None
+
     def _extract_function_signature(self, node, source_bytes: bytes) -> str:
         """Build a readable function signature including parameters and return type."""
         name = ""
@@ -275,6 +282,7 @@ class PythonExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": [],
                     "inheritanceChain": [],
+                    "associatedType": type_name,
                 }
 
         # Pass 2: Find the __init__ method and process assignments
@@ -364,6 +372,7 @@ class PythonExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": [],
                     "inheritanceChain": [],
+                    "associatedType": base_name,
                 }
 
     def _resolve_method_return_class(
@@ -466,6 +475,7 @@ class PythonExtractor(BaseExtractor):
                 "isSupportingType": False,
                 "parameters": self._extract_parameters(child, source_bytes),
                 "inheritanceChain": [],
+                "associatedType": self._extract_return_type(child, source_bytes),
             }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
@@ -588,6 +598,7 @@ class PythonExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(actual_node, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
+                    "associatedType": self._extract_return_type(actual_node, source_bytes),
                 }
 
             elif actual_node.type == "class_definition":
@@ -623,6 +634,7 @@ class PythonExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": heritage,
                     "aliases": [],
+                    "associatedType": name,
                 }
 
                 # Extract public methods from the class

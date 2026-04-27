@@ -72,6 +72,14 @@ class TypeScriptExtractor(BaseExtractor):
                 return True
         return False
 
+    def _extract_return_type(self, node, source_bytes: bytes) -> str | None:
+        """Extract the return type from a function/method node if available."""
+        for child in node.children:
+            if child.type == "type_annotation":
+                type_text = self._get_node_text(child, source_bytes)
+                return type_text.lstrip(": ").strip()
+        return None
+
     def _extract_signature(self, node, source_bytes: bytes, name_override: str = None) -> str:
         """
         Build a human-readable signature from a function/method node.
@@ -375,6 +383,7 @@ class TypeScriptExtractor(BaseExtractor):
                 "isSupportingType": False,
                 "parameters": [],
                 "inheritanceChain": [],
+                "associatedType": instantiated_class,
             }
 
     def _extract_class_methods(
@@ -439,6 +448,7 @@ class TypeScriptExtractor(BaseExtractor):
                 "isSupportingType": False,
                 "parameters": self._extract_parameters(member, source_bytes),
                 "inheritanceChain": [],
+                "associatedType": self._extract_return_type(member, source_bytes),
             }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
@@ -617,6 +627,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(decl, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
+                    "associatedType": self._extract_return_type(decl, source_bytes),
                 }
 
             elif decl.type == "lexical_declaration":
@@ -653,6 +664,7 @@ class TypeScriptExtractor(BaseExtractor):
                             "parameters": self._extract_parameters(value_node, source_bytes),
                             "inheritanceChain": [],
                             "aliases": [],
+                            "associatedType": self._extract_return_type(value_node, source_bytes),
                         }
                     if entity:
                         yield entity
@@ -685,6 +697,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": heritage,
                     "aliases": [],
+                    "associatedType": name,
                 }
                 yield entity
 
@@ -725,6 +738,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": heritage,
                     "aliases": [],
+                    "associatedType": name,
                 }
 
             elif decl.type == "type_alias_declaration":
@@ -751,6 +765,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
+                    "associatedType": name,
                 }
 
             elif decl.type == "enum_declaration":
@@ -777,6 +792,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
+                    "associatedType": name,
                 }
 
             if entity:

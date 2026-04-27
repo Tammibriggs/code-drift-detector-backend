@@ -43,8 +43,14 @@ class GoExtractor(BaseExtractor):
         """In Go, an identifier is exported if it starts with uppercase AND not internal."""
         if len(name) == 0 or not name[0].isupper():
             return False
-        # Also exclude names with internal suffixes (e.g., UserServiceInternal)
         return not is_internal_name(name, language="go")
+
+    def _extract_return_type(self, node, source_bytes: bytes) -> str | None:
+        """Extract the return type from a function/method node if available."""
+        result_node = node.child_by_field_name("result")
+        if result_node:
+            return self._get_node_text(result_node, source_bytes).strip()
+        return None
 
     def _extract_func_signature(self, node, source_bytes: bytes) -> str:
         """Build a readable function signature including parameters and return type."""
@@ -217,6 +223,7 @@ class GoExtractor(BaseExtractor):
                         "isSupportingType": False,
                         "parameters": [],
                         "inheritanceChain": [],
+                        "associatedType": type_base,
                     }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
@@ -255,6 +262,7 @@ class GoExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
+                    "associatedType": self._extract_return_type(child, source_bytes),
                 }
 
             elif child.type == "method_declaration":
@@ -282,6 +290,7 @@ class GoExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
+                    "associatedType": self._extract_return_type(child, source_bytes),
                 }
 
             elif child.type == "type_declaration":
@@ -319,6 +328,7 @@ class GoExtractor(BaseExtractor):
                             "parameters": [],
                             "inheritanceChain": heritage,
                             "aliases": [],
+                            "associatedType": name,
                         }
 
                         # Extract sub-resource accessor fields from the struct
@@ -350,6 +360,7 @@ class GoExtractor(BaseExtractor):
                             "parameters": [],
                             "inheritanceChain": embedded,
                             "aliases": [],
+                            "associatedType": name,
                         }
                     else:
                         # Type alias (e.g., type UserID string)
@@ -367,6 +378,7 @@ class GoExtractor(BaseExtractor):
                             "parameters": [],
                             "inheritanceChain": [],
                             "aliases": [],
+                            "associatedType": name,
                         }
                         # Emit alias record if RHS is a type_identifier (type Y = X)
                         if type_node.type == "type_identifier" and name != original_type:

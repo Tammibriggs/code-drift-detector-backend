@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from app.reconciliation.candidate_finder import CandidateFinder, Candidate
 from app.reconciliation.filters.external_ref import filter_external_references
 from app.reconciliation.filters.context import filter_by_context
-from app.reconciliation.filters.concrete_type import filter_by_concrete_type
 from app.reconciliation.filters.llm_fallback import llm_disambiguate_async, llm_check_stdlib_async
 from app.reconciliation.filters.strict import filter_strict
 from app.reconciliation.drift_detector import detect_drifts
@@ -20,10 +19,13 @@ from app.reconciliation.drift_detector import detect_drifts
 class ResolvedLink:
     """Result of resolving a single doc reference."""
     doc_ref_raw_text: str       # Original text from the doc
-    resolved_entity_id: str | None  # Matched CodeEntity ObjectId, or None
-    resolved_entity_name: str | None  # Name of the matched entity
-    resolved_entity_parent: str | None  # Parent of the matched entity
-    match_type: str             # "exact", "fuzzy", or "none"
+    resolved_entity_ids: list[str]  # Matched CodeEntity ObjectIds
+    resolved_entity_names: list[str]  # Names of the matched entities
+    resolved_entity_parents: list[str | None]  # Parents of the matched entities
+    resolved_entity_types: list[str]  # Types of the matched entities (e.g. "class", "function")
+    resolved_entity_package_uris: list[str | None] # Package URIs of the matched entities
+    match_types: list[str]             # "exact", "fuzzy", or "none"
+    activated_filter: str | None # Exact context filter activated (if any)
     linkage_reason: str         # Human-readable explanation of why this link was made
     drifts: list[dict]          # Detected drifts (post-reconciliation)
     is_stale: bool              # Whether the reference is stale (no match found)
@@ -43,7 +45,6 @@ async def resolve_doc_references(
     1. Candidate Finder (Aho-Corasick + Levenshtein)
     2. Filter 1: External Reference (stdlib elimination)
     3. Filter 2: Context (qualifier + section/page disambiguation)
-    4. Filter 3: Abstract Type (inheritance depth ranking)
     5. LLM Fallback (optional — when 2+ candidates remain after filters 1-3)
     6. Filter 4: Strict (final confidence scoring)
     7. Drift Detection (post-reconciliation)
@@ -66,6 +67,12 @@ async def resolve_doc_references(
     # Map all doc refs by ID for context property lookups
     doc_refs_by_id = {ref.get("_id"): ref for ref in doc_refs if ref.get("_id")}
 
+    # ====================================================================
+    # Main Reconciliation Loop
+    # Now run the full filter pipeline on ALL doc refs.
+    # Child refs (e.g. "ability") now have enriched context.immediate from Phase 1,
+    # so the context filter can properly resolve them via the injected entity.
+    # ====================================================================
     results: list[ResolvedLink] = []
 
     for ref in doc_refs:
@@ -74,9 +81,11 @@ async def resolve_doc_references(
         surrounding = ref.get("surroundingText")
         section = ref.get("sectionHeading")
         first_segment = ref.get("firstSegment")
+        code_block_language = ref.get("codeBlockLanguage")
+        package_uri = ref.get("packageURI")
 
         # --- Step 1: Find candidates ---
-        candidates = finder.find_candidates(raw_text)
+        candidates = finder.find_candidates(raw_text, code_block_language=code_block_language, package_uri=package_uri)
 
         if not candidates:
             results.append(_make_unresolved(raw_text, "No matching candidates found"))
@@ -101,74 +110,74 @@ async def resolve_doc_references(
             candidates, ref, doc_refs_by_id, all_entities_map
         )
 
-        # --- Step 4: Filter 3 — Abstract Type ---
-        # candidates = filter_by_concrete_type(candidates, all_entities_map)
-
-        # --- Step 5: LLM Fallback ---
-        # Only invoked when multiple candidates remain and filters couldn't decide
-        llm_winner = None
-        if use_llm_fallback and len(candidates) >= 2:
-            # First check if it's a standard library reference that escaped Filter 1
-            is_stdlib = await llm_check_stdlib_async(raw_text, surrounding, languages)
-            if is_stdlib:
-                results.append(_make_unresolved(
-                    raw_text, "Filtered: stdlib/external reference (LLM)", is_llm_stdlib=True
-                ))
-                continue
+        # # --- Step 5: LLM Fallback ---
+        # # Only invoked when multiple candidates remain and filters couldn't decide
+        # llm_winner = None
+        # if use_llm_fallback and len(candidates) >= 2:
+        #     # First check if it's a standard library reference that escaped Filter 1
+        #     is_stdlib = await llm_check_stdlib_async(raw_text, surrounding, languages)
+        #     if is_stdlib:
+        #         results.append(_make_unresolved(
+        #             raw_text, "Filtered: stdlib/external reference (LLM)", is_llm_stdlib=True
+        #         ))
+        #         continue
                 
-            # If not stdlib, ask the LLM to disambiguate the remaining candidates
-            llm_winner = await llm_disambiguate_async(raw_text, surrounding, candidates)
+        #     # If not stdlib, ask the LLM to disambiguate the remaining candidates
+        #     llm_winner = await llm_disambiguate_async(raw_text, surrounding, candidates)
 
-        # --- Step 6: Filter 4 — Strict (final decision) ---
-        if llm_winner:
-            winner = llm_winner
-        else:
-            winner = filter_strict(candidates, context_activated)
+         # --- Step 6: Filter 4 — Strict (final decision) ---
+        # if llm_winner:
+        #     winners = [llm_winner]
+        # else:
+        winners = filter_strict(candidates, context_activated)
 
-        if winner:
+        if winners:
             # Build the resolved link
-            linkage_parts = [f"matched '{winner.name}'"]
-            if winner.parent_name:
-                linkage_parts.append(f"on {winner.parent_name}")
-            linkage_parts.append(f"({winner.match_type} match)")
-            if llm_winner:
-                linkage_parts.append("[LLM-assisted]")
-            linkage_reason = " ".join(linkage_parts)
+            linkage_parts = [f"matched '{w.name}' ({w.match_type} match)" for w in winners]
+            linkage_reason = ", ".join(linkage_parts)
 
             # --- Step 7: Drift Detection (post-reconciliation) ---
-            drifts = detect_drifts(raw_text, winner, probable_kind)
+            drifts = []
+            for w in winners:
+                drifts.extend(detect_drifts(raw_text, w, probable_kind))
 
             resolved = ResolvedLink(
                 doc_ref_raw_text=raw_text,
-                resolved_entity_id=winner.entity_id,
-                resolved_entity_name=winner.name,
-                resolved_entity_parent=winner.parent_name,
-                match_type=winner.match_type,
+                resolved_entity_ids=[w.entity_id for w in winners],
+                resolved_entity_names=[w.name for w in winners],
+                resolved_entity_parents=[w.parent_name for w in winners],
+                resolved_entity_types=[w.entity_type for w in winners],
+                resolved_entity_package_uris=[w.package_uri for w in winners],
+                match_types=[w.match_type for w in winners],
+                activated_filter=context_activated,
                 linkage_reason=linkage_reason,
                 drifts=drifts,
                 is_stale=False,
             )
             results.append(resolved)
-            
-           
+
         else:
             resolved = _make_unresolved(
                 raw_text, f"Rejected: {len(candidates)} candidates but none met confidence threshold"
             )
             results.append(resolved)
-           
 
     return results
+
+
 
 
 def _make_unresolved(raw_text: str, reason: str, is_llm_stdlib: bool = False) -> ResolvedLink:
     """Create an unresolved link result."""
     return ResolvedLink(
         doc_ref_raw_text=raw_text,
-        resolved_entity_id=None,
-        resolved_entity_name=None,
-        resolved_entity_parent=None,
-        match_type="none",
+        resolved_entity_ids=[],
+        resolved_entity_names=[],
+        resolved_entity_parents=[],
+        resolved_entity_types=[],
+        resolved_entity_package_uris=[],
+        match_types=[],
+        activated_filter=None,
         linkage_reason=reason,
         drifts=[],
         is_stale=True,

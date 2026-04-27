@@ -8,7 +8,7 @@ from typing import Iterator
 import re
 
 # Defines what an extracted entity looks like before MongoDB insertion
-CodeEntityDict = dict  # { name, type, filePath, lineStart, lineEnd, signature, parentName, isExported, isSupportingType, parameters, inheritanceChain, aliases, packageURI, [language populated by orchestrator] }
+CodeEntityDict = dict  # { name, type, filePath, lineStart, lineEnd, signature, parentName, isExported, isSupportingType, parameters, inheritanceChain, aliases, packageURI, associatedType, [language populated by orchestrator] }
 
 # Alias record emitted by extractors for re-exports and import aliases.
 # Distinguished from entities by type == "alias".
@@ -46,5 +46,6 @@ class BaseExtractor(ABC):
         - isSupportingType (bool): True for interfaces/types/enums (not flagged as undocumented)
         - parameters (list[dict]): Ordered list of {name, type, defaultValue, isOptional}
         - inheritanceChain (list[str]): Direct parent classes/interfaces
+        - associatedType (str | None): Return type, class name, or initialized class
         """
         ...

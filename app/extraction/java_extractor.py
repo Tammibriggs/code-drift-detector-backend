@@ -66,6 +66,13 @@ class JavaExtractor(BaseExtractor):
                 return "private" in mod_text or "protected" in mod_text
         return False
 
+    def _extract_return_type(self, node, source_bytes: bytes) -> str | None:
+        """Extract the return type from a method declaration if available."""
+        type_node = node.child_by_field_name("type")
+        if type_node:
+            return self._get_node_text(type_node, source_bytes).strip()
+        return None
+
     def _extract_method_signature(self, node, source_bytes: bytes) -> str:
         """Build a readable method signature including name, params, and return type."""
         name = ""
@@ -256,6 +263,7 @@ class JavaExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
+                    "associatedType": instantiated,
                 }
 
     def _extract_class_members(
@@ -299,6 +307,7 @@ class JavaExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(member, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
+                    "associatedType": self._extract_return_type(member, source_bytes),
                 }
 
             # Note: constants (public static final) are no longer extracted
@@ -361,6 +370,7 @@ class JavaExtractor(BaseExtractor):
                 "parameters": [],
                 "inheritanceChain": heritage,
                 "aliases": [],
+                "associatedType": name,
             }
 
             # Extract public methods from the class
@@ -402,6 +412,7 @@ class JavaExtractor(BaseExtractor):
                 "parameters": [],
                 "inheritanceChain": heritage,
                 "aliases": [],
+                "associatedType": name,
             }
 
             # Extract interface method signatures
@@ -425,6 +436,7 @@ class JavaExtractor(BaseExtractor):
                                 "parameters": self._extract_parameters(member, source_bytes),
                                 "inheritanceChain": [],
                                 "aliases": [],
+                                "associatedType": self._extract_return_type(member, source_bytes),
                             }
 
         elif node.type == "enum_declaration":
@@ -457,4 +469,5 @@ class JavaExtractor(BaseExtractor):
                 "parameters": [],
                 "inheritanceChain": [],
                 "aliases": [],
+                "associatedType": name,
             }

@@ -26,7 +26,7 @@ def filter_by_context(
     ref: dict,
     doc_refs_by_id: dict,
     all_entities_map: dict
-) -> tuple[list[Candidate], bool]:
+) -> tuple[list[Candidate], str | None]:
     """
     Filter 2: Context Filter for Accessors and Callables.
     Evaluates escalating spheres of context (Immediate -> Local -> Global). 
@@ -36,9 +36,13 @@ def filter_by_context(
     3. Hierarchy Filter (Descendants: candidate matches descendant class parentName)
     """
     if len(candidates) <= 1:
-        return candidates, False
+        return candidates, None
 
     probable_kind = ref.get("probableKind")
+
+    # [PHASE 2] Skip context filter for variable instantiations (parent is null, variableName exists)
+    if ref.get("parent") is None and ref.get("variableName"):
+        return candidates, None
 
     # Resolve parent ID to raw text (parent is a UUID, not a name)
     parent_id = ref.get("parent")
@@ -46,10 +50,12 @@ def filter_by_context(
     if parent_id:
         parent_ref = doc_refs_by_id.get(parent_id)
         if parent_ref:
-            term_parent = parent_ref.get("rawText", "")
+            raw_parent = parent_ref.get("rawText", "")
+            # Base name only to handle callables (e.g. client.auth() -> auth)
+            term_parent = raw_parent.split('(')[0].strip()
     
     if probable_kind not in ("accessor", "callable", "unknown"):
-        return candidates, False
+        return candidates, None
 
     ctx = ref.get("context", {})
     imm_ids = set(ctx.get("immediate", []))
@@ -67,46 +73,56 @@ def filter_by_context(
         if not c_ids: continue
 
         # Resolve context IDs to their actual CodeEntity documents natively
-        context_class_entities = []
+        context_entities = []
         for cid in c_ids:
             context_ref = doc_refs_by_id.get(cid)
             if not context_ref: continue
-            name = context_ref.get("rawText")
-            if not name: continue
+            raw_text = context_ref.get("rawText")
+            if not raw_text: continue
             
+            # Extract base name to handle callables (e.g., "useStream('<user-id>')")
+            name = raw_text.split('(')[0].strip()
+            
+            ref_package_uri = context_ref.get("packageURI")
+
             # Find entities in all_entities_map matching this name by entity name or alias
             for entity in all_entities_map.values():
-                if entity.get("type") == "class" and (
+                if ref_package_uri and entity.get("packageURI") != ref_package_uri:
+                    continue
+
+                if entity.get("type") in ("class", "function") and (
                     entity.get("name") == name
                     or name in entity.get("aliases", [])
                 ):
-                    context_class_entities.append(entity)
+                    context_entities.append(entity)
         
         # 1. Context Filter (Matches Context Class directly)
-        for entity in context_class_entities:
-            class_name = entity.get("name")
-            matched = [c for c in candidates if c.parent_name == class_name]
-            if matched: return matched, True
+        for entity in context_entities:
+            associated_type = entity.get("associatedType")
+            if not associated_type: continue
+            matched = [c for c in candidates if c.parent_name == associated_type]
+            if matched: return matched, "context_direct"
 
         # 2. Context Hierarchy Filter (Ancestors of the Class)
-        for entity in context_class_entities:
+        for entity in context_entities:
             for ancestor in entity.get("inheritanceChain", []):
                 matched = [c for c in candidates if c.parent_name == ancestor]
-                if matched: return matched, True
+                if matched: return matched, "context_ancestor"
 
         # 3. Context Hierarchy Filter (Descendants of the Class)
-        for entity in context_class_entities:
-            class_name = entity.get("name")
+        for entity in context_entities:
+            associated_type = entity.get("associatedType")
+            if not associated_type: continue
             
             # Find all classes that inherit from our context class
             descendants = []
             for e in all_entities_map.values():
-                if e.get("type") == "class" and class_name in e.get("inheritanceChain", []):
+                if e.get("type") == "class" and associated_type in e.get("inheritanceChain", []):
                     descendants.append(e.get("name"))
             
             for desc_name in descendants:
                 matched = [c for c in candidates if c.parent_name == desc_name]
-                if matched: return matched, True
+                if matched: return matched, "context_descendant"
 
     # 4. Fallback: Context Name Similarity
     # Handles two cases the exact context filters (1-3) can't resolve:
@@ -116,20 +132,26 @@ def filter_by_context(
     ranked = []
     max_score = 0.0
 
-    # Pre-compute: if term_parent matches an accessor entity, get the class it instantiates (via signature)
-    # e.g. accessor "workflow" has signature "StateGraph" → resolves workflow.addNode() to StateGraph.addNode()
-    accessor_target_class = None
+    # Pre-compute: build a set of class names that an accessor named `term_parent`
+    # provides access to (via its signature field).
+    # Multiple classes can have same-named accessor fields pointing to different classes.
+    # e.g. accessor "auth" on SupabaseClient has associatedType "AuthClient"
+    #      → candidates whose parent_name == "AuthClient" get score 1.0
+    accessor_target_classes: set[str] = set()
     if term_parent:
         for e in all_entities_map.values():
             if e.get("type") == "accessor" and e.get("name") == term_parent:
-                accessor_target_class = e.get("signature")
-                break
+                # Use associatedType (class name) instead of raw signature
+                assoc = e.get("associatedType")
+                if assoc:
+                    accessor_target_classes.add(assoc)
 
     for c in candidates:
         if not c.parent_name: continue
 
-        # Type-based resolution: accessor signature matches candidate's parent class
-        if accessor_target_class and c.parent_name == accessor_target_class:
+        # Type-based resolution: the accessor named term_parent points to c's parent class
+        # e.g. term_parent="auth", c.parent_name="AuthClient" → accessor "auth" has sig "AuthClient"
+        if c.parent_name in accessor_target_classes:
             score = 1.0
         else:
             # Compute similarity against the parent class name
@@ -161,16 +183,16 @@ def filter_by_context(
 
     if probable_kind == "callable":
         if max_score > 0:
-            return [c for score, c in ranked if score == max_score], True
+            return [c for score, c in ranked if score == max_score], "context_similarity"
         else:
             # Elimination rule: zero matching parentNames across potential candidates.
             # We assume it's a global function (which has no parent_name).
             global_funcs = [c for c in candidates if not c.parent_name]
-            if global_funcs: return global_funcs, True
-            return [], True # eliminate all entirely
+            if global_funcs: return global_funcs, "context_similarity"
+            return [], "context_similarity" # eliminate all entirely
     # Eliminate candidates with a score less than the computed max_score        
     elif probable_kind == "accessor":
         if max_score > 0:
-            return [c for score, c in ranked if score == max_score], True
+            return [c for score, c in ranked if score == max_score], "context_similarity"
 
-    return candidates, False
+    return candidates, None

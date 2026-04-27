@@ -391,10 +391,17 @@ async def run_scan(
             if first_seg in (page_var_index.get(page_id) or set()):
                 continue  # Already resolved locally by extractor
 
+            ref_lang = ref.get("codeBlockLanguage")
+
             # Search globally for most popular variableName match
             candidates_global = global_var_index.get(first_seg, [])
             if not candidates_global:
                 continue
+
+            if ref_lang:
+                candidates_global = [cand for cand in candidates_global if cand.get("codeBlockLanguage") == ref_lang]
+                if not candidates_global:
+                    continue
 
             # Pick the most popular — grouped by rawText + isDestructured,
             # choose the combination that appears most across all pages
@@ -423,6 +430,9 @@ async def run_scan(
                 ref["probableKind"] = popular_ref.get("probableKind", ref["probableKind"])
                 ref["parent"] = popular_ref["parent"]
 
+            # Only code block references should inherit the packageURI
+            if ref.get("extractionSource") == "code_block":
+                ref["packageURI"] = popular_ref.get("packageURI")
 
 
         # ============================================================
@@ -447,7 +457,7 @@ async def run_scan(
             use_llm_fallback=True,
         )
 
-        print(f"[Scan] Reconciliation complete: {sum(1 for r in resolved_links if r.resolved_entity_id)} / {len(resolved_links)} resolved")
+        print(f"[Scan] Reconciliation complete: {sum(1 for r in resolved_links if r.resolved_entity_ids)} / {len(resolved_links)} resolved")
         job["progress"] = 90
 
         # ============================================================
@@ -477,12 +487,15 @@ async def run_scan(
                 "lineStart": original_ref.get("lineStart"),
                 "lineEnd": original_ref.get("lineEnd"),
                 "probableKind": original_ref.get("probableKind"),
+                "codeBlockLanguage": original_ref.get("codeBlockLanguage"),
                 "parent": None,  # Parent linking handled at query time
                 "context": original_ref.get("context", {"immediate": [], "local": [], "global": []}),
                 "variableName": original_ref.get("variableName"),
                 "firstSegment": original_ref.get("firstSegment"),
+                "packageURI": original_ref.get("packageURI"),
+                "isDestructured": original_ref.get("isDestructured", False),
                 "surroundingText": original_ref.get("surroundingText"),
-                "resolvedEntityId": ObjectId(link.resolved_entity_id) if link.resolved_entity_id else None,
+                "resolvedEntityIds": [ObjectId(eid) for eid in link.resolved_entity_ids],
                 "isStale": link.is_stale,
                 "drifts": link.drifts,
                 "creationMethod": "auto_extracted",
@@ -512,7 +525,7 @@ async def run_scan(
         # Compute orphan pages (doc pages with zero resolved references)
         pages_with_refs = set()
         for i, link in enumerate(resolved_links):
-            if link.resolved_entity_id and i < len(all_doc_refs):
+            if link.resolved_entity_ids and i < len(all_doc_refs):
                 pages_with_refs.add(all_doc_refs[i].get("docPageId"))
         orphan_page_count = len(all_doc_pages) - len(pages_with_refs)
 

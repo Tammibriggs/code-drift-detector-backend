@@ -9,7 +9,7 @@ from app.reconciliation.candidate_finder import Candidate
 def filter_strict(
     candidates: list[Candidate],
     context_activated: bool = False,
-) -> Candidate | None:
+) -> list[Candidate] | None:
     """
     Filter 4: Strict Filter.
 
@@ -24,16 +24,16 @@ def filter_strict(
         context_activated: whether context filter matched
 
     Returns:
-        Chosen Candidate or None
+        Chosen Candidate list or None
     """
     if not candidates:
         return None
 
-    if len(candidates) == 1:
-        return candidates[0]
+    # if len(candidates) == 1:
+    #     return candidates[0]
 
-    # If more than one candidate left, only use the first one if we had context activation
-    if context_activated:
-        return candidates[0]
+    # # If more than one candidate left, only use the first one if we had context activation
+    # if context_activated:
+    #     return candidates[0]
 
-    return None
+    return candidates

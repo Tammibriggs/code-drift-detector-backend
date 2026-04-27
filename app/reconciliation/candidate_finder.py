@@ -29,6 +29,8 @@ class Candidate:
     parameters: list[dict]   # Entity parameter list
     inheritance_chain: list[str]  # Direct parents
     signature: str           # Full signature
+    language: str            # The language of the code entity
+    package_uri: str | None  # The package URI of the entity
     match_type: str = "exact"  # "exact" or "fuzzy"
     edit_distance: int = 0     # 0 for exact, >0 for fuzzy
 
@@ -140,7 +142,7 @@ class CandidateFinder:
         # Pre-compute normalized names for fuzzy matching
         self._all_normalized = list(self._normalized_to_names.keys())
 
-    def find_candidates(self, raw_text: str) -> list[Candidate]:
+    def find_candidates(self, raw_text: str, code_block_language: str | None = None, package_uri: str | None = None) -> list[Candidate]:
         """
         Find all candidate entities for a given doc reference term.
         Returns a list of Candidate objects sorted by match quality.
@@ -154,9 +156,21 @@ class CandidateFinder:
         candidates: list[Candidate] = []
         seen_ids: set[str] = set()
 
+        def _is_language_match(entity_lang: str) -> bool:
+            if not code_block_language:
+                return True
+            return entity_lang.lower() == code_block_language.lower()
+
+        def _is_package_match(entity_package: str | None) -> bool:
+            if not package_uri:
+                return True
+            return entity_package == package_uri
+
         # --- Stage 1: Exact match (by entity name, then by alias name) ---
         exact_entities = self._name_to_entities.get(base_name, [])
         for entity in exact_entities:
+            if not _is_language_match(entity.get("language", "")) or not _is_package_match(entity.get("packageURI")):
+                continue
             eid = str(entity["_id"])
             if eid not in seen_ids:
                 seen_ids.add(eid)
@@ -165,6 +179,8 @@ class CandidateFinder:
         # Also check alias names for exact match
         alias_entities = self._alias_to_entities.get(base_name, [])
         for entity in alias_entities:
+            if not _is_language_match(entity.get("language", "")) or not _is_package_match(entity.get("packageURI")):
+                continue
             eid = str(entity["_id"])
             if eid not in seen_ids:
                 seen_ids.add(eid)
@@ -179,12 +195,16 @@ class CandidateFinder:
         #             continue  # Already checked in Stage 1
         #         # Look up by entity name
         #         for entity in self._name_to_entities.get(name, []):
+        #             if not _is_language_match(entity.get("language", "")):
+        #                 continue
         #             eid = str(entity["_id"])
         #             if eid not in seen_ids:
         #                 seen_ids.add(eid)
         #                 candidates.append(self._make_candidate(entity, "exact", 0))
         #         # Also look up by alias name
         #         for entity in self._alias_to_entities.get(name, []):
+        #             if not _is_language_match(entity.get("language", "")):
+        #                 continue
         #             eid = str(entity["_id"])
         #             if eid not in seen_ids:
         #                 seen_ids.add(eid)
@@ -199,6 +219,8 @@ class CandidateFinder:
         #             original_names = self._normalized_to_names[norm_name]
         #             for name in original_names:
         #                 for entity in self._name_to_entities.get(name, []):
+        #                     if not _is_language_match(entity.get("language", "")):
+        #                         continue
         #                     eid = str(entity["_id"])
         #                     if eid not in seen_ids:
         #                         seen_ids.add(eid)
@@ -240,6 +262,8 @@ class CandidateFinder:
             parameters=entity.get("parameters", []),
             inheritance_chain=entity.get("inheritanceChain", []),
             signature=entity.get("signature", ""),
+            language=entity.get("language", ""),
+            package_uri=entity.get("packageURI"),
             match_type=match_type,
             edit_distance=edit_distance,
         )

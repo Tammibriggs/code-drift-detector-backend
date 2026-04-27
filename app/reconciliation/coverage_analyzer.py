@@ -71,11 +71,11 @@ def analyze_coverage(
     obsolete_terms = _find_obsolete_terms(resolved_links, doc_refs)
 
     # --- 2. Find undocumented entities (no doc refs point to them) ---
-    documented_ids = {
-        link.resolved_entity_id
-        for link in resolved_links
-        if link.resolved_entity_id
-    }
+    documented_ids = set()
+    for link in resolved_links:
+        if link.resolved_entity_ids:
+            documented_ids.update(link.resolved_entity_ids)
+            
     undocumented = _find_undocumented_entities(entities, documented_ids)
 
     # --- 3. Compute coverage metrics ---
@@ -84,7 +84,7 @@ def analyze_coverage(
     undocumented_count = total_entities - documented_count
     coverage_pct = (documented_count / total_entities * 100) if total_entities > 0 else 0.0
 
-    resolved_count = sum(1 for l in resolved_links if l.resolved_entity_id)
+    resolved_count = sum(1 for l in resolved_links if l.resolved_entity_ids)
 
     return CoverageReport(
         total_doc_refs=len(doc_refs),
@@ -117,7 +117,7 @@ def _find_obsolete_terms(
         ref_lookup[key] = ref
 
     for link in resolved_links:
-        if link.resolved_entity_id is not None:
+        if link.resolved_entity_ids:
             continue  # Successfully resolved, not obsolete
 
         # Find the original doc ref

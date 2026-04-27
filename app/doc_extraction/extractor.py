@@ -227,6 +227,7 @@ def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], 
         "lineEnd": line_offset,
         "probableKind": classify_term(raw_text),
         "parent": None,
+        "rootParentId": None,
         "context": {"immediate": [], "local": [], "global": []},
         "variableName": None,
         "firstSegment": raw_text.split('.')[0] if '.' in raw_text else None,
@@ -279,6 +280,7 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             "lineEnd": line_offset,
             "probableKind": kind,
             "parent": parent_id,
+            "rootParentId": None,
             "context": {"immediate": [], "local": [], "global": []},
             "variableName": None,
             "firstSegment": first_segment,
@@ -842,6 +844,9 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             all_refs.append(ref)
 
     # ==================== Variable Resolution & Context Pass ====================
+    # Sort references by line number first so we can resolve variables to their closest preceding definition
+    all_refs.sort(key=lambda x: x["lineStart"])
+
     # Build maps for local and global context
     global_ids = [r["_id"] for r in all_refs]
     local_map = {}
@@ -856,7 +861,9 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         if r["probableKind"] == "unknown" and r["parent"] is None and r["rawText"][0].islower():
             # First term in a chain, lowercase — likely an instantiated variable
             sh = r["sectionHeading"] or "UNKNOWN"
-            local_candidates = [cand for cand in all_refs if cand["_id"] in local_map[sh]]
+            # Get candidates preceding or at the current line, and reverse to check closest first
+            local_candidates = [cand for cand in all_refs if cand["_id"] in local_map[sh] and cand["lineStart"] <= r["lineStart"]]
+            local_candidates.reverse()
             
             resolved_class = None
             resolved_kind = None
@@ -864,29 +871,34 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             resolved_parent = None
             # Search local
             for cand in local_candidates:
+                if cand["_id"] == r["_id"]: continue
                 varnames = (cand.get("variableName") or "").split(",")
-                if r["rawText"] in [v.strip() for v in varnames] and r["rawText"] == r["firstSegment"]:
+                # Added check for r["firstSegment"] is None to support single-term variables, though usually r["firstSegment"] == r["rawText"]
+                if r["rawText"] in [v.strip() for v in varnames] and (r["firstSegment"] is None or r["rawText"] == r["firstSegment"]):
                     if not cand.get("isDestructured"):
                         resolved_class = cand["rawText"]
                         resolved_kind = cand['probableKind']
                         resolved_parent = cand["parent"]
+                        resolved_pkg = cand.get("packageURI")
                     else:
                         resolved_parent = cand["_id"]
-                    resolved_pkg = cand.get("packageURI")
                     break
             
             # Search global if not found
             if not resolved_class and not resolved_pkg:
-                for cand in all_refs:
+                global_candidates = [cand for cand in all_refs if cand["lineStart"] <= r["lineStart"]]
+                global_candidates.reverse()
+                for cand in global_candidates:
+                    if cand["_id"] == r["_id"]: continue
                     varnames = (cand.get("variableName") or "").split(",")
-                    if r["rawText"] in [v.strip() for v in varnames] and r["rawText"] == r["firstSegment"]:
+                    if r["rawText"] in [v.strip() for v in varnames] and (r["firstSegment"] is None or r["rawText"] == r["firstSegment"]):
                         if not cand.get("isDestructured"):
                             resolved_class = cand["rawText"]
                             resolved_kind = cand['probableKind']
                             resolved_parent = cand["parent"]
+                            resolved_pkg = cand.get("packageURI")
                         else:
                             resolved_parent = cand["_id"]
-                        resolved_pkg = cand.get("packageURI")
                         break
             
             if resolved_class:
@@ -898,24 +910,23 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             
             if resolved_pkg and r.get("extractionSource") == "code_block":
                 r["packageURI"] = resolved_pkg 
-            # else:
-            #     r["probableKind"] = "accessor"
-    # Propagate packageURI from parent references to their children (Chain Inheritance)
-    pkg_lookup = {r["_id"]: r.get("packageURI") for r in all_refs if r.get("packageURI")}
-    changed = True
-    while changed:
-        changed = False
-        for r in all_refs:
-            if r.get("extractionSource") == "code_block" and not r.get("packageURI") and r.get("parent"):
-                parent_pkg = pkg_lookup.get(r.get("parent"))
-                if parent_pkg:
-                    r["packageURI"] = parent_pkg
-                    pkg_lookup[r["_id"]] = parent_pkg
-                    changed = True
+
+    # Find the root parent for each reference and assign it to rootParentId
+    # Build a parent lookup dict for quick traversal
+    parent_map = {r["_id"]: r.get("parent") for r in all_refs if r.get("parent")}
+    for r in all_refs:
+        if r.get("parent"):
+            root_id = r.get("parent")
+            visited = {r["_id"]}
+            while root_id in parent_map:
+                if root_id in visited:
+                    break
+                visited.add(root_id)
+                root_id = parent_map[root_id]
+            r["rootParentId"] = root_id
 
 
-    # Sort references by line number to ensure chronological output in JSON
-    all_refs.sort(key=lambda x: x["lineStart"])
+    # all_refs is already sorted by lineStart above
 
     # Assign contexts to each ref
     for r in all_refs:
