@@ -31,6 +31,8 @@ class Candidate:
     signature: str           # Full signature
     language: str            # The language of the code entity
     package_uri: str | None  # The package URI of the entity
+    line_start: int | None = None
+    line_end: int | None = None
     match_type: str = "exact"  # "exact" or "fuzzy"
     edit_distance: int = 0     # 0 for exact, >0 for fuzzy
 
@@ -264,6 +266,8 @@ class CandidateFinder:
             signature=entity.get("signature", ""),
             language=entity.get("language", ""),
             package_uri=entity.get("packageURI"),
+            line_start=entity.get("lineStart"),
+            line_end=entity.get("lineEnd"),
             match_type=match_type,
             edit_distance=edit_distance,
         )

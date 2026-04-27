@@ -862,47 +862,50 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             # First term in a chain, lowercase — likely an instantiated variable
             sh = r["sectionHeading"] or "UNKNOWN"
             # Get candidates preceding or at the current line, and reverse to check closest first
-            local_candidates = [cand for cand in all_refs if cand["_id"] in local_map[sh] and cand["lineStart"] <= r["lineStart"]]
-            local_candidates.reverse()
-            
-            resolved_class = None
+            resolved_term = None
             resolved_kind = None
             resolved_pkg = None
             resolved_parent = None
-            # Search local
-            for cand in local_candidates:
-                if cand["_id"] == r["_id"]: continue
-                varnames = (cand.get("variableName") or "").split(",")
-                # Added check for r["firstSegment"] is None to support single-term variables, though usually r["firstSegment"] == r["rawText"]
-                if r["rawText"] in [v.strip() for v in varnames] and (r["firstSegment"] is None or r["rawText"] == r["firstSegment"]):
-                    if not cand.get("isDestructured"):
-                        resolved_class = cand["rawText"]
-                        resolved_kind = cand['probableKind']
-                        resolved_parent = cand["parent"]
-                        resolved_pkg = cand.get("packageURI")
-                    else:
-                        resolved_parent = cand["_id"]
-                    break
             
-            # Search global if not found
-            if not resolved_class and not resolved_pkg:
-                global_candidates = [cand for cand in all_refs if cand["lineStart"] <= r["lineStart"]]
-                global_candidates.reverse()
-                for cand in global_candidates:
+            def _check_candidates(candidates):
+                nonlocal resolved_term, resolved_kind, resolved_pkg, resolved_parent
+                for cand in candidates:
                     if cand["_id"] == r["_id"]: continue
                     varnames = (cand.get("variableName") or "").split(",")
                     if r["rawText"] in [v.strip() for v in varnames] and (r["firstSegment"] is None or r["rawText"] == r["firstSegment"]):
                         if not cand.get("isDestructured"):
-                            resolved_class = cand["rawText"]
+                            resolved_term = cand["rawText"]
                             resolved_kind = cand['probableKind']
                             resolved_parent = cand["parent"]
                             resolved_pkg = cand.get("packageURI")
                         else:
                             resolved_parent = cand["_id"]
-                        break
+                        return True
+                return False
+
+            # 1. Search local preceding
+            local_preceding = [cand for cand in all_refs if cand["_id"] in local_map[sh] and cand["lineStart"] <= r["lineStart"]]
+            local_preceding.reverse()
+            _check_candidates(local_preceding)
+
+            # 2. Search local succeeding
+            if not resolved_term and not resolved_pkg:
+                local_succeeding = [cand for cand in all_refs if cand["_id"] in local_map[sh] and cand["lineStart"] > r["lineStart"]]
+                _check_candidates(local_succeeding)
             
-            if resolved_class:
-                r["rawText"] = resolved_class
+            # 3. Search global preceding
+            if not resolved_term and not resolved_pkg:
+                global_preceding = [cand for cand in all_refs if cand["lineStart"] <= r["lineStart"]]
+                global_preceding.reverse()
+                _check_candidates(global_preceding)
+                
+            # 4. Search global succeeding
+            if not resolved_term and not resolved_pkg:
+                global_succeeding = [cand for cand in all_refs if cand["lineStart"] > r["lineStart"]]
+                _check_candidates(global_succeeding)
+            
+            if resolved_term:
+                r["rawText"] = resolved_term
                 r["probableKind"] = resolved_kind
             
             if resolved_parent:

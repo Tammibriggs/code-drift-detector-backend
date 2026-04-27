@@ -24,6 +24,8 @@ class ResolvedLink:
     resolved_entity_parents: list[str | None]  # Parents of the matched entities
     resolved_entity_types: list[str]  # Types of the matched entities (e.g. "class", "function")
     resolved_entity_package_uris: list[str | None] # Package URIs of the matched entities
+    resolved_entity_line_starts: list[int | None]
+    resolved_entity_line_ends: list[int | None]
     match_types: list[str]             # "exact", "fuzzy", or "none"
     activated_filter: str | None # Exact context filter activated (if any)
     linkage_reason: str         # Human-readable explanation of why this link was made
@@ -129,7 +131,8 @@ async def resolve_doc_references(
         # if llm_winner:
         #     winners = [llm_winner]
         # else:
-        winners = filter_strict(candidates, context_activated)
+        has_parent = bool(ref.get("parent"))
+        winners = filter_strict(candidates, context_activated, has_parent=has_parent)
 
         if winners:
             # Build the resolved link
@@ -148,6 +151,8 @@ async def resolve_doc_references(
                 resolved_entity_parents=[w.parent_name for w in winners],
                 resolved_entity_types=[w.entity_type for w in winners],
                 resolved_entity_package_uris=[w.package_uri for w in winners],
+                resolved_entity_line_starts=[w.line_start for w in winners],
+                resolved_entity_line_ends=[w.line_end for w in winners],
                 match_types=[w.match_type for w in winners],
                 activated_filter=context_activated,
                 linkage_reason=linkage_reason,
@@ -176,6 +181,8 @@ def _make_unresolved(raw_text: str, reason: str, is_llm_stdlib: bool = False) ->
         resolved_entity_parents=[],
         resolved_entity_types=[],
         resolved_entity_package_uris=[],
+        resolved_entity_line_starts=[],
+        resolved_entity_line_ends=[],
         match_types=[],
         activated_filter=None,
         linkage_reason=reason,
