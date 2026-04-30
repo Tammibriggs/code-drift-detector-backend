@@ -265,7 +265,7 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
         elif i > 0 and not is_last:
             kind = "accessor"
         elif is_last and i > 0:
-            kind = "field"
+            kind = "property"
         else:
             kind = classify_term(part)
 
@@ -298,6 +298,77 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
 
     # Mark the full chain text as seen to avoid duplicate entire chains
     seen.add(chain_text)
+    return refs
+
+
+def _extract_inline_call_args(
+    term: str,
+    line_offset: int,
+    section_heading: Optional[str],
+    surrounding_text: str,
+    seen: set,
+    imported_names: dict = None,
+) -> List[DocRefDict]:
+    """
+    For an inline callable term like `toThreadMessages(stream.messages)`,
+    parse the top-level argument list and emit DocRef entries for any argument
+    that is itself a valid code expression (dot-chain or plain identifier).
+
+    Only the outermost argument list is processed (non-recursive), which covers
+    the common pattern of passing a member-access expression as an argument.
+    The shared `seen` set prevents duplicates with refs emitted from code blocks.
+    """
+    if imported_names is None:
+        imported_names = {}
+
+    # Find the outermost opening paren
+    paren_idx = term.find("(")
+    if paren_idx == -1:
+        return []
+
+    # Extract everything between the outermost parens
+    args_str = term[paren_idx + 1:]
+    if args_str.endswith(")"):
+        args_str = args_str[:-1]
+
+    # Split the argument string on commas at depth 0 (respecting nested parens)
+    args: List[str] = []
+    current: List[str] = []
+    depth = 0
+    for ch in args_str:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            args.append("".join(current).strip())
+            current = []
+            continue
+        current.append(ch)
+    if current:
+        args.append("".join(current).strip())
+
+    refs: List[DocRefDict] = []
+    for arg in args:
+        if not arg or not _is_valid_code_term(arg):
+            # Skip literals, empty strings, or non-identifier tokens
+            continue
+        if "." in arg:
+            # Dot-chain argument (e.g. stream.messages) — emit all chain parts
+            refs.extend(
+                _emit_term_chain(
+                    arg, line_offset, section_heading, surrounding_text,
+                    "inline_code", seen, imported_names
+                )
+            )
+        else:
+            # Plain identifier argument — emit a single base ref
+            ref = _emit_base(
+                arg, line_offset, section_heading, surrounding_text,
+                "inline_code", seen, imported_names
+            )
+            if ref:
+                refs.append(ref)
     return refs
 
 
@@ -737,7 +808,8 @@ def _build_skip_zones(content: str) -> List[Tuple[int, int]]:
     """
     Pre-scan fenced code blocks to find skip zones.
     A skip zone starts after an unsupported-language block ends and
-    continues until the next supported-language block starts (or EOF).
+    continues until the next supported-language block starts, or a new 
+    H1/H2 header is encountered (or EOF).
     Inline terms within skip zones are not extracted.
     """
     # Collect all fenced blocks with their positions and language tags
@@ -751,6 +823,9 @@ def _build_skip_zones(content: str) -> List[Tuple[int, int]]:
             "is_supported": is_supported,
             "raw_tags": tokens
         })
+
+    # Collect all H1/H2 heading start positions
+    h1_h2_starts = [m.start() for m in HEADING_RE.finditer(content) if len(m.group(1)) <= 2]
 
     skip_zones: List[Tuple[int, int]] = []
     i = 0
@@ -766,7 +841,13 @@ def _build_skip_zones(content: str) -> List[Tuple[int, int]]:
                 if blocks[j]["is_supported"]:
                     zone_end = blocks[j]["start"]
                     break
-                # If the next block is also unsupported, extend the skip zone past it
+            
+            # ALSO end at the next H1/H2 heading if it comes before zone_end
+            for h_start in h1_h2_starts:
+                if h_start > block["end"]: # Zone truly starts after the block
+                    if h_start < zone_end:
+                        zone_end = h_start
+                    break
 
             skip_zones.append((zone_start, zone_end))
         i += 1
@@ -827,6 +908,11 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         term = match.group(1).strip()
         offset = match.start()
 
+        # Discard trailing brackets for type-like array annotations (e.g. BaseMessage[])
+        if term and term[0].isupper():
+            while term.endswith("[]"):
+                term = term[:-2]
+
         # Skip inline terms residing in a skip zone (after unsupported blocks)
         if _in_skip_zone(offset, skip_zones):
             continue
@@ -842,6 +928,12 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         # General code term — use chain splitter
         for ref in _emit_term_chain(term, line, section_heading, surrounding, "inline_code", seen_terms):
             all_refs.append(ref)
+
+        # For inline callables, also emit refs for their arguments.
+        # e.g. `toThreadMessages(stream.messages)` → also emit stream + messages.
+        if "(" in term:
+            for ref in _extract_inline_call_args(term, line, section_heading, surrounding, seen_terms):
+                all_refs.append(ref)
 
     # ==================== Variable Resolution & Context Pass ====================
     # Sort references by line number first so we can resolve variables to their closest preceding definition

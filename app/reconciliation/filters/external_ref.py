@@ -18,7 +18,7 @@ STDLIB_NAMES: dict[str, set[str]] = {
         "Object", "String", "Number", "Boolean", "Symbol", "BigInt",
         "JSON", "Math", "Date", "RegExp", "Error", "TypeError",
         "RangeError", "SyntaxError", "ReferenceError", "URIError",
-        "Function", "Proxy", "Reflect", "Intl",
+        "Function", "Proxy", "Reflect", "Intl", "import"
         # Common built-in methods
         "parseInt", "parseFloat", "isNaN", "isFinite",
         "setTimeout", "setInterval", "clearTimeout", "clearInterval",

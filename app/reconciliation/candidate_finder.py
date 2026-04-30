@@ -166,7 +166,7 @@ class CandidateFinder:
         def _is_package_match(entity_package: str | None) -> bool:
             if not package_uri:
                 return True
-            return entity_package == package_uri
+            return bool(entity_package and entity_package in package_uri)
 
         # --- Stage 1: Exact match (by entity name, then by alias name) ---
         exact_entities = self._name_to_entities.get(base_name, [])

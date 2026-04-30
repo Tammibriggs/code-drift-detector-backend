@@ -226,6 +226,84 @@ class GoExtractor(BaseExtractor):
                         "associatedType": type_base,
                     }
 
+    def _extract_struct_fields(
+        self, type_node, struct_name: str, file_path: str, source_bytes: bytes,
+        skip_names: set[str] | None = None
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Extract exported named fields from a struct definition as 'property' entities.
+        Skips fields already yielded as accessors (via skip_names) and embedded types.
+        """
+        _skip = skip_names or set()
+
+        for child in type_node.children:
+            if child.type == "field_declaration_list":
+                for field in child.children:
+                    if field.type != "field_declaration":
+                        continue
+
+                    field_name = None
+                    field_type = None
+
+                    for sub in field.children:
+                        if sub.type == "field_identifier":
+                            field_name = self._get_node_text(sub, source_bytes)
+                        elif sub.type in (
+                            "type_identifier", "pointer_type",
+                            "qualified_type", "slice_type",
+                            "map_type", "array_type",
+                            "interface_type", "function_type",
+                            "channel_type",
+                        ):
+                            field_type = self._get_node_text(sub, source_bytes)
+
+                    # Must have explicit name (skip embedded types)
+                    if not field_name:
+                        continue
+
+                    # Skip already-yielded accessors
+                    if field_name in _skip:
+                        continue
+
+                    # Must be exported (PascalCase)
+                    if not self._is_exported(field_name):
+                        continue
+
+                    # Build associatedType: strip pointer/slice/map syntax
+                    assoc_type = None
+                    if field_type:
+                        base = field_type.lstrip("*").lstrip("[]").strip()
+                        if "." in base:
+                            base = base.split(".")[-1]
+                        # Only set associatedType for named types (not primitives)
+                        _GO_PRIMITIVES = {
+                            "string", "int", "bool", "float64", "float32",
+                            "error", "byte", "rune", "int64", "int32",
+                            "int16", "int8", "uint", "uint64", "uint32",
+                            "uint16", "uint8", "uintptr", "complex64",
+                            "complex128", "any", "interface{}",
+                        }
+                        if base and base not in _GO_PRIMITIVES and base[0].isupper():
+                            assoc_type = base
+
+                    sig = f"{field_name} {field_type}" if field_type else field_name
+
+                    yield {
+                        "name": field_name,
+                        "type": "property",
+                        "filePath": file_path,
+                        "lineStart": field.start_point[0] + 1,
+                        "lineEnd": field.end_point[0] + 1,
+                        "signature": self._clean_signature(sig),
+                        "parentName": struct_name,
+                        "isExported": True,
+                        "isSupportingType": False,
+                        "parameters": [],
+                        "inheritanceChain": [],
+                        "aliases": [],
+                        "associatedType": assoc_type,
+                    }
+
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
         """
         Parse a Go file and yield exported code entities and alias records.
@@ -331,12 +409,21 @@ class GoExtractor(BaseExtractor):
                             "associatedType": name,
                         }
 
-                        # Extract sub-resource accessor fields from the struct
+                        # Extract sub-resource accessor fields and collect names
+                        accessor_names: set[str] = set()
                         for acc in self._extract_struct_accessors(
                             type_node, name, file_path, source_bytes
                         ):
                             acc["aliases"] = []
+                            accessor_names.add(acc["name"])
                             yield acc
+
+                        # Extract remaining exported fields as properties
+                        for field in self._extract_struct_fields(
+                            type_node, name, file_path, source_bytes, skip_names=accessor_names
+                        ):
+                            field["aliases"] = []
+                            yield field
 
                     elif type_node.type == "interface_type":
                         # Interfaces can embed other interfaces
@@ -362,6 +449,31 @@ class GoExtractor(BaseExtractor):
                             "aliases": [],
                             "associatedType": name,
                         }
+
+                        # Extract method signatures from the interface body
+                        for iface_child in type_node.children:
+                            if iface_child.type == "method_spec":
+                                m_name_node = iface_child.child_by_field_name("name")
+                                if not m_name_node:
+                                    continue
+                                m_name = self._get_node_text(m_name_node, source_bytes)
+                                if not self._is_exported(m_name):
+                                    continue
+                                yield {
+                                    "name": m_name,
+                                    "type": "method",
+                                    "filePath": file_path,
+                                    "lineStart": iface_child.start_point[0] + 1,
+                                    "lineEnd": iface_child.end_point[0] + 1,
+                                    "signature": self._extract_func_signature(iface_child, source_bytes),
+                                    "parentName": name,
+                                    "isExported": True,
+                                    "isSupportingType": True,
+                                    "parameters": self._extract_parameters(iface_child, source_bytes),
+                                    "inheritanceChain": [],
+                                    "aliases": [],
+                                    "associatedType": self._extract_return_type(iface_child, source_bytes),
+                                }
                     else:
                         # Type alias (e.g., type UserID string)
                         original_type = self._get_node_text(type_node, source_bytes)

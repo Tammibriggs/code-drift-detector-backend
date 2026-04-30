@@ -266,6 +266,92 @@ class JavaExtractor(BaseExtractor):
                     "associatedType": instantiated,
                 }
 
+    def _extract_class_fields(
+        self, class_node, class_name: str, file_path: str, source_bytes: bytes,
+        skip_names: set[str] | None = None
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Extract public fields from a class body as 'property' entities.
+        Skips fields already yielded as accessors (via skip_names).
+        """
+        body = class_node.child_by_field_name("body")
+        if not body:
+            return
+
+        _skip = skip_names or set()
+
+        for member in body.children:
+            if member.type != "field_declaration":
+                continue
+
+            # Must be public (or at least not private/protected)
+            if self._is_private_or_protected(member, source_bytes):
+                continue
+
+            # Get the field type
+            field_type = None
+            for child in member.children:
+                if child.type in (
+                    "type_identifier", "generic_type",
+                    "scoped_type_identifier", "integral_type",
+                    "floating_point_type", "boolean_type",
+                    "array_type", "void_type",
+                ):
+                    field_type = self._get_node_text(child, source_bytes)
+                    break
+
+            # Extract each variable declarator in the field
+            for child in member.children:
+                if child.type != "variable_declarator":
+                    continue
+
+                name_node = child.child_by_field_name("name")
+                if not name_node:
+                    continue
+
+                field_name = self._get_node_text(name_node, source_bytes)
+
+                # Skip already-yielded accessors
+                if field_name in _skip:
+                    continue
+
+                # Skip internal names
+                if is_internal_name(field_name, language="java"):
+                    continue
+
+                # Build associatedType from declared type
+                assoc_type = None
+                if field_type:
+                    base = field_type
+                    if "<" in base:
+                        base = base.split("<")[0].strip()
+                    if "." in base:
+                        base = base.split(".")[-1]
+                    _JAVA_PRIMITIVES = {
+                        "int", "long", "short", "byte", "float", "double",
+                        "boolean", "char", "void", "String",
+                    }
+                    if base not in _JAVA_PRIMITIVES:
+                        assoc_type = base
+
+                sig = f"{field_type} {field_name}" if field_type else field_name
+
+                yield {
+                    "name": field_name,
+                    "type": "property",
+                    "filePath": file_path,
+                    "lineStart": member.start_point[0] + 1,
+                    "lineEnd": member.end_point[0] + 1,
+                    "signature": self._clean_signature(sig),
+                    "parentName": class_name,
+                    "isExported": True,
+                    "isSupportingType": False,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                    "aliases": [],
+                    "associatedType": assoc_type,
+                }
+
     def _extract_class_members(
         self, class_node, class_name: str, file_path: str, source_bytes: bytes
     ) -> Iterator[CodeEntityDict]:
@@ -376,8 +462,15 @@ class JavaExtractor(BaseExtractor):
             # Extract public methods from the class
             yield from self._extract_class_members(node, name, file_path, source_bytes)
 
-            # Extract sub-resource accessor fields
-            yield from self._extract_class_accessors(node, name, file_path, source_bytes)
+            # Extract sub-resource accessor fields and collect names
+            accessor_names: set[str] = set()
+            for acc in self._extract_class_accessors(node, name, file_path, source_bytes):
+                accessor_names.add(acc["name"])
+                yield acc
+
+            # Extract remaining public fields as properties
+            for field in self._extract_class_fields(node, name, file_path, source_bytes, skip_names=accessor_names):
+                yield field
 
         elif node.type == "interface_declaration":
             if not self._is_public(node, source_bytes):
@@ -471,3 +564,36 @@ class JavaExtractor(BaseExtractor):
                 "aliases": [],
                 "associatedType": name,
             }
+
+            # Extract constant members from the enum body
+            body = node.child_by_field_name("body")
+            if body:
+                for member in body.children:
+                    if member.type != "enum_constant":
+                        continue
+                    c_name_node = member.child_by_field_name("name")
+                    if not c_name_node:
+                        continue
+                    c_name = self._get_node_text(c_name_node, source_bytes)
+
+                    # Build signature: include arguments if present (e.g. RED(255, 0, 0))
+                    args_node = member.child_by_field_name("arguments")
+                    sig = c_name
+                    if args_node:
+                        sig += self._get_node_text(args_node, source_bytes)
+
+                    yield {
+                        "name": c_name,
+                        "type": "constant",
+                        "filePath": file_path,
+                        "lineStart": member.start_point[0] + 1,
+                        "lineEnd": member.end_point[0] + 1,
+                        "signature": self._clean_signature(sig),
+                        "parentName": name,
+                        "isExported": True,
+                        "isSupportingType": True,
+                        "parameters": [],
+                        "inheritanceChain": [],
+                        "aliases": [],
+                        "associatedType": None,
+                    }

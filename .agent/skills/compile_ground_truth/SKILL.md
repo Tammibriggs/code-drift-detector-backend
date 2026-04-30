@@ -20,7 +20,7 @@ This skill allows the Agent to recover and verify traceability links between doc
 ### 1. Execute Pipeline Extraction
 Given a `<specified-docs-file>`, run the following pipeline command from the Agent Directory using the virtual environment:
 ```bash
-.venv/bin/python3 run_pipeline.py --docs <specified-docs-file>
+.venv/bin/python3 scripts/run_pipeline.py --docs <specified-docs-file>
 ```
 Wait for the command to finish. This will populate `extracted_doc_refs.json` and `extracted_entities.json`.
 
@@ -46,7 +46,8 @@ Iterate through the extracted doc references. **Skip** the reference if:
 
 ### 4. Resolve Entities
 For each valid doc reference:
-- Read `extracted_entities.json` (or use search tools) to find code entities that represent the exact term.
+- **First, consult the existing `ground_truth.json`.** Check if the same `rawText` has already been resolved in a similar context. If it has, use that existing resolution as your primary reference.
+- If no matching resolution exists in the ground truth, read `extracted_entities.json` (or use search tools) to find code entities that represent the exact term.
 - Evaluate the term details (e.g., `probableKind`, `codeBlockLanguage`, `surroundingText` [if available], `parent`, `extractionSource`) to select the correct candidate.
 
 ### 5. Verify via Source Code
@@ -67,6 +68,7 @@ The format to append should match the existing structure:
     "variableName": "<From DocRef>",
     "firstSegment": "<From DocRef>",
     "codeBlockLanguage": "<From DocRef>",
+    "packageURI": "<From DocRef>",
     "filePath": "<From DocRef>",
     "resolutions": [
         {
@@ -75,10 +77,7 @@ The format to append should match the existing structure:
             "filePath": "<From Entity>",
             "lineStart": <From Entity>,
             "lineEnd": <From Entity>,
-            "signature": "<From Entity>",
             "parentName": "<From Entity>",
-            "isExported": <From Entity>,
-            "isSupportingType": <From Entity>,
             "inheritanceChain": <From Entity>,
             "aliases": <From Entity>,
             "language": "<From Entity>",
@@ -88,7 +87,7 @@ The format to append should match the existing structure:
     ]
 }
 ```
-**Note:** Some references might correctly resolve to multiple entities (e.g., cross-language and cross-package implementations). Include all valid matches in the `resolutions` array, similar to the existing elements in `ground_truth.json`.
+**Note - Multiple Entities:** Some references might correctly resolve to multiple entities (e.g., cross-language and cross-package implementations). **This is especially critical for `inline_code` references.** Since inline code blocks do not explicitly belong to a specific language or package context, they typically describe the concept broadly. Therefore, always attempt to resolve `inline_code` references to ALL relevant code entities across multiple languages (e.g., Python and TypeScript) and packages, and include all of them in the `resolutions` array.
 
 ### 7. Iterate and Complete
 Continue this process until all valid doc references for `<specified-docs-file>` have been mapped and added to `ground_truth.json`.

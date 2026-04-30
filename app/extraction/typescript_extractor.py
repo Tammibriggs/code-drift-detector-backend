@@ -220,8 +220,8 @@ class TypeScriptExtractor(BaseExtractor):
         base = text.split("<")[0].strip()
         # Strip namespace prefix: API.KitchenSink -> KitchenSink
         base = base.split(".")[-1].strip()
-        # Only return if it looks like a class name (PascalCase)
-        if base and base[0].isupper():
+        # Only return if it looks like a class name (PascalCase or $-prefixed)
+        if base and (base[0].isupper() or base[0] == "$"):
             return base
         return ""
 
@@ -386,6 +386,80 @@ class TypeScriptExtractor(BaseExtractor):
                 "associatedType": instantiated_class,
             }
 
+    def _extract_class_fields(
+        self, class_node, class_name: str, file_path: str, source_bytes: bytes,
+        skip_names: set[str] | None = None
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Extract public typed fields from a class body as 'property' entities.
+        Skips fields already yielded as accessors (via skip_names).
+        """
+        body = None
+        for child in class_node.children:
+            if child.type == "class_body":
+                body = child
+                break
+
+        if not body:
+            return
+
+        _skip = skip_names or set()
+
+        for member in body.children:
+            if member.type not in ("public_field_definition", "field_definition"):
+                continue
+
+            name_node = member.child_by_field_name("name")
+            if not name_node:
+                continue
+
+            field_name = self._get_node_text(name_node, source_bytes)
+
+            # Skip fields already yielded as accessors
+            if field_name in _skip:
+                continue
+
+            # Skip private/protected fields
+            is_private = False
+            for child in member.children:
+                if child.type in ("private", "protected", "accessibility_modifier"):
+                    modifier_text = self._get_node_text(child, source_bytes)
+                    if modifier_text in ("private", "protected"):
+                        is_private = True
+                        break
+            if is_private:
+                continue
+
+            # Skip internal names
+            if is_internal_name(field_name, language="typescript"):
+                continue
+
+            # Extract type annotation for associatedType
+            assoc_type = None
+            for child in member.children:
+                if child.type == "type_annotation":
+                    assoc_type = self._extract_named_type_text(child, source_bytes)
+                    break
+
+            # Build signature from the full field text
+            sig = self._clean_signature(self._get_node_text(member, source_bytes))
+
+            yield {
+                "name": field_name,
+                "type": "property",
+                "filePath": file_path,
+                "lineStart": member.start_point[0] + 1,
+                "lineEnd": member.end_point[0] + 1,
+                "signature": sig,
+                "parentName": class_name,
+                "isExported": True,
+                "isSupportingType": False,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": assoc_type,
+            }
+
     def _extract_class_methods(
         self, class_node, class_name: str, file_path: str, source_bytes: bytes
     ) -> Iterator[CodeEntityDict]:
@@ -450,6 +524,210 @@ class TypeScriptExtractor(BaseExtractor):
                 "inheritanceChain": [],
                 "associatedType": self._extract_return_type(member, source_bytes),
             }
+
+    def _extract_named_type_text(self, node, source_bytes: bytes) -> str | None:
+        """
+        Extract a meaningful associatedType string from a type_annotation node.
+        Returns the full annotation text when it contains at least one resolvable
+        named identifier. Returns None for anonymous inline objects ({ ... }),
+        plain primitives, and undefined/null-only unions.
+        """
+        text = self._get_node_text(node, source_bytes).lstrip(": ").strip()
+        # Split union arms; ignore undefined/null/void/never/unknown
+        arms = [a.strip() for a in text.split("|")]
+        meaningful = [a for a in arms if a not in ("undefined", "null", "void", "never", "unknown")]
+        if not meaningful:
+            return None
+        _PRIMITIVES = {"number", "string", "boolean", "any", "object", "bigint", "symbol"}
+        for arm in meaningful:
+            base = arm.split("<")[0].strip()
+            if base.startswith("{") or base.startswith("("):
+                continue  # Anonymous inline object / tuple
+            if base in _PRIMITIVES:
+                continue  # Plain primitive
+            # Has a named identifier — return full annotation text
+            return text
+        return None
+
+    def _extract_object_type_members(
+        self, type_node, parent_name: str, file_path: str, source_bytes: bytes
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Walk an object_type node's children and yield property/method entities.
+        Handles property_signature (→ "property") and method_signature (→ "method").
+        """
+        for child in type_node.children:
+            if child.type == "property_signature":
+                name_node = child.child_by_field_name("name")
+                if not name_node:
+                    continue
+                prop_name = self._get_node_text(name_node, source_bytes)
+                if is_internal_name(prop_name, language="typescript"):
+                    continue
+
+                assoc_type = None
+                for c in child.children:
+                    if c.type == "type_annotation":
+                        assoc_type = self._extract_named_type_text(c, source_bytes)
+                        break
+
+                yield {
+                    "name": prop_name,
+                    "type": "property",
+                    "filePath": file_path,
+                    "lineStart": child.start_point[0] + 1,
+                    "lineEnd": child.end_point[0] + 1,
+                    "signature": self._clean_signature(
+                        self._get_node_text(child, source_bytes)
+                    ),
+                    "parentName": parent_name,
+                    "isExported": True,
+                    "isSupportingType": True,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                    "aliases": [],
+                    "associatedType": assoc_type,
+                }
+
+            elif child.type == "method_signature":
+                name_node = child.child_by_field_name("name")
+                if not name_node:
+                    continue
+                method_name = self._get_node_text(name_node, source_bytes)
+                if is_internal_name(method_name, language="typescript"):
+                    continue
+
+                yield {
+                    "name": method_name,
+                    "type": "method",
+                    "filePath": file_path,
+                    "lineStart": child.start_point[0] + 1,
+                    "lineEnd": child.end_point[0] + 1,
+                    "signature": self._clean_signature(
+                        self._get_node_text(child, source_bytes)
+                    ),
+                    "parentName": parent_name,
+                    "isExported": True,
+                    "isSupportingType": True,
+                    "parameters": self._extract_parameters(child, source_bytes),
+                    "inheritanceChain": [],
+                    "aliases": [],
+                    "associatedType": self._extract_return_type(child, source_bytes),
+                }
+
+    def _extract_interface_members(
+        self, decl, name: str, file_path: str, source_bytes: bytes
+    ) -> Iterator[CodeEntityDict]:
+        """Extract property and method members from an interface_declaration body."""
+        body = decl.child_by_field_name("body")
+        if not body:
+            return
+        yield from self._extract_object_type_members(body, name, file_path, source_bytes)
+
+    def _walk_type_node_for_members(
+        self, node, parent_name: str, file_path: str, source_bytes: bytes
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Recursively walk a type node to find object_type bodies to extract members from.
+        Handles: object_type, intersection_type, conditional_type, parenthesized_type.
+        Does NOT recurse into union_type arms (ambiguous / non-structural).
+        """
+        if node.type == "object_type":
+            yield from self._extract_object_type_members(node, parent_name, file_path, source_bytes)
+
+        elif node.type == "intersection_type":
+            for arm in node.children:
+                if arm.type == "&":
+                    continue
+                yield from self._walk_type_node_for_members(arm, parent_name, file_path, source_bytes)
+
+        elif node.type == "conditional_type":
+            # A extends B ? TrueType : FalseType  — enter only the true branch
+            found_question = False
+            for child in node.children:
+                if child.type == "?":
+                    found_question = True
+                elif found_question:
+                    yield from self._walk_type_node_for_members(child, parent_name, file_path, source_bytes)
+                    break
+
+        elif node.type == "parenthesized_type":
+            for child in node.children:
+                if child.type not in ("(", ")"):
+                    yield from self._walk_type_node_for_members(child, parent_name, file_path, source_bytes)
+
+    def _extract_type_members(
+        self, decl, name: str, file_path: str, source_bytes: bytes
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Extract property/method members from a type_alias_declaration body.
+        Handles object types, intersection types (incl. conditional arms),
+        and parenthesized types. Yields nothing for unions, mapped types, etc.
+        """
+        value_node = decl.child_by_field_name("value")
+        if not value_node:
+            return
+        yield from self._walk_type_node_for_members(value_node, name, file_path, source_bytes)
+
+    def _extract_enum_members(
+        self, decl, name: str, file_path: str, source_bytes: bytes
+    ) -> Iterator[CodeEntityDict]:
+        """Extract constant entities from an enum_declaration body."""
+        body = None
+        for child in decl.children:
+            if child.type == "enum_body":
+                body = child
+                break
+        if not body:
+            return
+
+        for child in body.children:
+            if child.type == "enum_assignment":
+                # Name = value  (e.g. Active = "active")
+                const_name = ""
+                value_text = ""
+                for c in child.children:
+                    if c.type == "property_identifier" and not const_name:
+                        const_name = self._get_node_text(c, source_bytes)
+                    elif c.type not in ("=", "property_identifier"):
+                        value_text = self._get_node_text(c, source_bytes)
+                if not const_name:
+                    continue
+                sig = f"{const_name} = {value_text}" if value_text else const_name
+                yield {
+                    "name": const_name,
+                    "type": "constant",
+                    "filePath": file_path,
+                    "lineStart": child.start_point[0] + 1,
+                    "lineEnd": child.end_point[0] + 1,
+                    "signature": self._clean_signature(sig),
+                    "parentName": name,
+                    "isExported": True,
+                    "isSupportingType": True,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                    "aliases": [],
+                    "associatedType": None,
+                }
+
+            elif child.type == "property_identifier":
+                # Bare enum member with no initializer (e.g. Pending)
+                const_name = self._get_node_text(child, source_bytes)
+                yield {
+                    "name": const_name,
+                    "type": "constant",
+                    "filePath": file_path,
+                    "lineStart": child.start_point[0] + 1,
+                    "lineEnd": child.end_point[0] + 1,
+                    "signature": const_name,
+                    "parentName": name,
+                    "isExported": True,
+                    "isSupportingType": True,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                    "aliases": [],
+                    "associatedType": None,
+                }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
         """
@@ -671,7 +949,7 @@ class TypeScriptExtractor(BaseExtractor):
                         entity = None
                 return
 
-            elif decl.type == "class_declaration":
+            elif decl.type in ("class_declaration", "abstract_class_declaration"):
                 name_node = decl.child_by_field_name("name")
                 if not name_node:
                     return
@@ -706,10 +984,17 @@ class TypeScriptExtractor(BaseExtractor):
                     method_entity["aliases"] = []
                     yield method_entity
 
-                # Extract sub-resource accessor fields
+                # Extract sub-resource accessor fields and collect names
+                accessor_names: set[str] = set()
                 for accessor_entity in self._extract_class_accessors(decl, name, file_path, source_bytes):
                     accessor_entity["aliases"] = []
+                    accessor_names.add(accessor_entity["name"])
                     yield accessor_entity
+
+                # Extract remaining public fields as properties
+                for field_entity in self._extract_class_fields(decl, name, file_path, source_bytes, skip_names=accessor_names):
+                    field_entity["aliases"] = []
+                    yield field_entity
                 return
 
             elif decl.type == "interface_declaration":
@@ -740,6 +1025,13 @@ class TypeScriptExtractor(BaseExtractor):
                     "aliases": [],
                     "associatedType": name,
                 }
+                yield entity
+
+                # Extract property and method members from the interface body
+                for member_entity in self._extract_interface_members(decl, name, file_path, source_bytes):
+                    member_entity["aliases"] = []
+                    yield member_entity
+                return
 
             elif decl.type == "type_alias_declaration":
                 name_node = decl.child_by_field_name("name")
@@ -767,6 +1059,13 @@ class TypeScriptExtractor(BaseExtractor):
                     "aliases": [],
                     "associatedType": name,
                 }
+                yield entity
+
+                # Extract property and method members from the type body
+                for member_entity in self._extract_type_members(decl, name, file_path, source_bytes):
+                    member_entity["aliases"] = []
+                    yield member_entity
+                return
 
             elif decl.type == "enum_declaration":
                 name_node = decl.child_by_field_name("name")
@@ -794,6 +1093,13 @@ class TypeScriptExtractor(BaseExtractor):
                     "aliases": [],
                     "associatedType": name,
                 }
+                yield entity
+
+                # Extract constant members from the enum body
+                for member_entity in self._extract_enum_members(decl, name, file_path, source_bytes):
+                    member_entity["aliases"] = []
+                    yield member_entity
+                return
 
             if entity:
                 yield entity
@@ -810,15 +1116,16 @@ class TypeScriptExtractor(BaseExtractor):
 
             elif child.type in (
                 "function_declaration", "lexical_declaration",
-                "class_declaration", "interface_declaration",
-                "type_alias_declaration", "enum_declaration",
+                "class_declaration", "abstract_class_declaration",
+                "interface_declaration", "type_alias_declaration",
+                "enum_declaration",
             ):
                 # Detached definition: only yield if the entity or its parent class is exported
                 for entity in _process_declaration(child):
                     if entity["name"] in exported_names:
                         yield entity
                     elif entity.get("parentName") and entity["parentName"] in exported_names:
-                        # Class members (methods, accessors) whose parent class is exported
+                        # Members (methods, accessors, properties, constants) whose parent is exported
                         yield entity
 
         # Yield all alias records at the end

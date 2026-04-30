@@ -9,6 +9,9 @@ import re
 
 # Defines what an extracted entity looks like before MongoDB insertion
 CodeEntityDict = dict  # { name, type, filePath, lineStart, lineEnd, signature, parentName, isExported, isSupportingType, parameters, inheritanceChain, aliases, packageURI, associatedType, [language populated by orchestrator] }
+# type values: "function" | "method" | "class" | "interface" | "type" | "enum" | "property" | "constant" | "endpoint" | "cli_command" | "config_key" | "error_code" | "accessor"
+# "property"  — a named field/property in an interface, object type body, or class body
+# "constant"  — a named constant value in an enum (TS/Java) or Enum subclass (Python)
 
 # Alias record emitted by extractors for re-exports and import aliases.
 # Distinguished from entities by type == "alias".

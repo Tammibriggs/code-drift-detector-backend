@@ -54,7 +54,7 @@ def filter_by_context(
             # Base name only to handle callables (e.g. client.auth() -> auth)
             term_parent = raw_parent.split('(')[0].strip()
     
-    if probable_kind not in ("accessor", "callable", "unknown"):
+    if probable_kind not in ("accessor", "property", "callable", "unknown"):
         return candidates, None
 
     ctx = ref.get("context", {})
@@ -87,7 +87,8 @@ def filter_by_context(
 
             # Find entities in all_entities_map matching this name by entity name or alias
             for entity in all_entities_map.values():
-                if ref_package_uri and entity.get("packageURI") != ref_package_uri:
+                entity_package = entity.get("packageURI")
+                if ref_package_uri and (not entity_package or entity_package not in ref_package_uri):
                     continue
 
                 if entity.get("type") in ("class", "function") and (

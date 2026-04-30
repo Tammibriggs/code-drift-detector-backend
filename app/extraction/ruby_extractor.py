@@ -236,6 +236,99 @@ class RubyExtractor(BaseExtractor):
                         "associatedType": base,
                     }
 
+    def _extract_class_fields(
+        self, body_node, class_name: str, file_path: str, source_bytes: bytes,
+        skip_names: set[str] | None = None
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Extract public fields from a class body as 'property' entities.
+        Sources: attr_reader/attr_accessor declarations and @var = value in initialize.
+        Skips fields already yielded as accessors (via skip_names).
+        Ruby is untyped, so associatedType is always None.
+        """
+        if not body_node:
+            return
+
+        _skip = skip_names or set()
+        seen: set[str] = set()
+
+        # Pass 1: attr_reader / attr_accessor / attr_writer declarations
+        for child in body_node.children:
+            if child.type == "call":
+                method_node = child.child_by_field_name("method")
+                if not method_node:
+                    continue
+                method_name = self._get_node_text(method_node, source_bytes)
+                if method_name not in ("attr_reader", "attr_accessor", "attr_writer"):
+                    continue
+
+                # Extract symbol arguments (:name, :email)
+                args = child.child_by_field_name("arguments")
+                if not args:
+                    continue
+                for arg in args.children:
+                    if arg.type in ("simple_symbol", "symbol"):
+                        sym_text = self._get_node_text(arg, source_bytes).lstrip(":")
+                        if sym_text.startswith("_") or sym_text in _skip or sym_text in seen:
+                            continue
+                        seen.add(sym_text)
+                        yield {
+                            "name": sym_text,
+                            "type": "property",
+                            "filePath": file_path,
+                            "lineStart": child.start_point[0] + 1,
+                            "lineEnd": child.end_point[0] + 1,
+                            "signature": f"{method_name} :{sym_text}",
+                            "parentName": class_name,
+                            "isExported": True,
+                            "isSupportingType": False,
+                            "parameters": [],
+                            "inheritanceChain": [],
+                            "aliases": [],
+                            "associatedType": None,
+                        }
+
+        # Pass 2: @var = value assignments in initialize (non-accessor)
+        for child in body_node.children:
+            if child.type != "method":
+                continue
+            name_node = child.child_by_field_name("name")
+            if not name_node or self._get_node_text(name_node, source_bytes) != "initialize":
+                continue
+
+            init_body = child.child_by_field_name("body")
+            if not init_body:
+                continue
+
+            for stmt in init_body.children:
+                if stmt.type != "assignment":
+                    continue
+                left = stmt.child_by_field_name("left")
+                if not left:
+                    continue
+                left_text = self._get_node_text(left, source_bytes)
+                if not left_text.startswith("@") or left_text.startswith("@@"):
+                    continue
+                field_name = left_text[1:]  # Strip "@"
+                if field_name.startswith("_") or field_name in _skip or field_name in seen:
+                    continue
+                seen.add(field_name)
+                yield {
+                    "name": field_name,
+                    "type": "property",
+                    "filePath": file_path,
+                    "lineStart": stmt.start_point[0] + 1,
+                    "lineEnd": stmt.end_point[0] + 1,
+                    "signature": field_name,
+                    "parentName": class_name,
+                    "isExported": True,
+                    "isSupportingType": False,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                    "aliases": [],
+                    "associatedType": None,
+                }
+
     def _extract_methods(
         self, body_node, parent_name: str, file_path: str, source_bytes: bytes
     ) -> Iterator[CodeEntityDict]:
@@ -358,8 +451,14 @@ class RubyExtractor(BaseExtractor):
                 body = child.child_by_field_name("body")
                 if body:
                     yield from self._extract_methods(body, fq_name, file_path, source_bytes)
-                    # Extract accessor fields from initialize method
-                    yield from self._extract_class_accessors(body, fq_name, file_path, source_bytes)
+                    # Extract accessor fields and collect names
+                    accessor_names: set[str] = set()
+                    for acc in self._extract_class_accessors(body, fq_name, file_path, source_bytes):
+                        accessor_names.add(acc["name"])
+                        yield acc
+                    # Extract remaining fields as properties
+                    for field in self._extract_class_fields(body, fq_name, file_path, source_bytes, skip_names=accessor_names):
+                        yield field
                     # Recurse for nested classes/modules
                     yield from self._extract_from_body(body, file_path, source_bytes, fq_name)
 

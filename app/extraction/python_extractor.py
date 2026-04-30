@@ -411,7 +411,7 @@ class PythonExtractor(BaseExtractor):
         return decorators
 
     def _is_dataclass_or_protocol(self, node, source_bytes: bytes) -> bool:
-        """Check if a class uses @dataclass decorator or inherits from Protocol/TypedDict."""
+        """Check if a class uses @dataclass decorator or inherits from Protocol/TypedDict/Enum."""
         # Check decorators
         decorators = self._get_decorators(node, source_bytes)
         for dec in decorators:
@@ -422,10 +422,204 @@ class PythonExtractor(BaseExtractor):
         superclass_node = node.child_by_field_name("superclasses")
         if superclass_node:
             text = self._get_node_text(superclass_node, source_bytes)
-            if any(base in text for base in ("Protocol", "TypedDict", "BaseModel", "NamedTuple")):
+            if any(base in text for base in (
+                "Protocol", "TypedDict", "BaseModel", "NamedTuple",
+                "Enum", "IntEnum", "StrEnum", "Flag", "IntFlag",
+            )):
                 return True
 
         return False
+
+    def _is_enum_class(self, node, source_bytes: bytes) -> bool:
+        """Check if a class inherits from an Enum base (Enum, IntEnum, StrEnum, etc.)."""
+        superclass_node = node.child_by_field_name("superclasses")
+        if not superclass_node:
+            return False
+        text = self._get_node_text(superclass_node, source_bytes)
+        return any(base in text for base in (
+            "Enum", "IntEnum", "StrEnum", "Flag", "IntFlag",
+        ))
+
+    def _extract_enum_constants(
+        self, class_node, class_name: str, file_path: str, source_bytes: bytes
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Extract constant entities from a Python Enum subclass body.
+        Handles assignment patterns like: ACTIVE = "active"  or  RED = auto()
+        """
+        body = class_node.child_by_field_name("body")
+        if not body:
+            return
+
+        for child in body.children:
+            if child.type != "expression_statement":
+                continue
+            for expr in child.children:
+                if expr.type != "assignment":
+                    continue
+                left = expr.child_by_field_name("left")
+                right = expr.child_by_field_name("right")
+                if not left or not right:
+                    continue
+                if left.type != "identifier":
+                    continue
+                const_name = self._get_node_text(left, source_bytes)
+                # Skip dunder / private names
+                if const_name.startswith("_"):
+                    continue
+                value_text = self._get_node_text(right, source_bytes)
+                sig = f"{const_name} = {value_text}"
+                yield {
+                    "name": const_name,
+                    "type": "constant",
+                    "filePath": file_path,
+                    "lineStart": child.start_point[0] + 1,
+                    "lineEnd": child.end_point[0] + 1,
+                    "signature": self._clean_signature(sig),
+                    "parentName": class_name,
+                    "isExported": True,
+                    "isSupportingType": True,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                    "aliases": [],
+                    "associatedType": None,
+                }
+
+    def _extract_class_fields(
+        self, class_node, class_name: str, file_path: str, source_bytes: bytes,
+        skip_names: set[str] | None = None
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Extract public fields from a class body as 'property' entities.
+        Sources: class-level annotations and __init__ self.x = value assignments.
+        Skips fields already yielded as accessors or enum constants (via skip_names).
+        """
+        body = class_node.child_by_field_name("body")
+        if not body:
+            return
+
+        _skip = skip_names or set()
+        seen: set[str] = set()
+
+        # Pass 1: Class-level annotations (name: type  or  name: type = value)
+        for child in body.children:
+            if child.type == "expression_statement":
+                for expr in child.children:
+                    if expr.type == "assignment":
+                        left = expr.child_by_field_name("left")
+                        if not left or left.type != "identifier":
+                            continue
+                        field_name = self._get_node_text(left, source_bytes)
+                        if field_name.startswith("_") or field_name in _skip or field_name in seen:
+                            continue
+                        # Check for type annotation
+                        type_text = None
+                        for c in expr.children:
+                            if c.type == "type":
+                                type_text = self._get_node_text(c, source_bytes).strip()
+                                break
+                        assoc_type = None
+                        if type_text:
+                            base = type_text.split("[")[0].strip()
+                            if base and base[0].isupper() and base not in ("str", "int", "float", "bool", "bytes", "None", "Any"):
+                                assoc_type = base
+                        sig = f"{field_name}: {type_text}" if type_text else field_name
+                        seen.add(field_name)
+                        yield {
+                            "name": field_name,
+                            "type": "property",
+                            "filePath": file_path,
+                            "lineStart": child.start_point[0] + 1,
+                            "lineEnd": child.end_point[0] + 1,
+                            "signature": self._clean_signature(sig),
+                            "parentName": class_name,
+                            "isExported": True,
+                            "isSupportingType": False,
+                            "parameters": [],
+                            "inheritanceChain": [],
+                            "aliases": [],
+                            "associatedType": assoc_type,
+                        }
+
+            elif child.type == "annotated_assignment":
+                name_node = child.child_by_field_name("left")
+                type_node = child.child_by_field_name("annotation")
+                if not name_node or name_node.type != "identifier":
+                    continue
+                field_name = self._get_node_text(name_node, source_bytes)
+                if field_name.startswith("_") or field_name in _skip or field_name in seen:
+                    continue
+                type_text = self._get_node_text(type_node, source_bytes).strip() if type_node else None
+                assoc_type = None
+                if type_text:
+                    base = type_text.split("[")[0].strip()
+                    if base and base[0].isupper() and base not in ("str", "int", "float", "bool", "bytes", "None", "Any"):
+                        assoc_type = base
+                sig = f"{field_name}: {type_text}" if type_text else field_name
+                seen.add(field_name)
+                yield {
+                    "name": field_name,
+                    "type": "property",
+                    "filePath": file_path,
+                    "lineStart": child.start_point[0] + 1,
+                    "lineEnd": child.end_point[0] + 1,
+                    "signature": self._clean_signature(sig),
+                    "parentName": class_name,
+                    "isExported": True,
+                    "isSupportingType": False,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                    "aliases": [],
+                    "associatedType": assoc_type,
+                }
+
+        # Pass 2: __init__ self.x = value assignments (including untyped)
+        init_method = None
+        for child in body.children:
+            if child.type == "function_definition":
+                name_node = child.child_by_field_name("name")
+                if name_node and self._get_node_text(name_node, source_bytes) == "__init__":
+                    init_method = child
+                    break
+
+        if not init_method:
+            return
+
+        init_body = init_method.child_by_field_name("body")
+        if not init_body:
+            return
+
+        for stmt in init_body.children:
+            if stmt.type != "expression_statement":
+                continue
+            for expr in stmt.children:
+                if expr.type != "assignment":
+                    continue
+                left = expr.child_by_field_name("left")
+                if not left or left.type != "attribute":
+                    continue
+                left_text = self._get_node_text(left, source_bytes)
+                if not left_text.startswith("self."):
+                    continue
+                field_name = left_text[5:]  # Strip "self."
+                if field_name.startswith("_") or field_name in _skip or field_name in seen:
+                    continue
+                seen.add(field_name)
+                yield {
+                    "name": field_name,
+                    "type": "property",
+                    "filePath": file_path,
+                    "lineStart": stmt.start_point[0] + 1,
+                    "lineEnd": stmt.end_point[0] + 1,
+                    "signature": field_name,
+                    "parentName": class_name,
+                    "isExported": True,
+                    "isSupportingType": False,
+                    "parameters": [],
+                    "inheritanceChain": [],
+                    "aliases": [],
+                    "associatedType": None,
+                }
 
     def _extract_class_methods(
         self, class_node, class_name: str, file_path: str, source_bytes: bytes
@@ -644,12 +838,32 @@ class PythonExtractor(BaseExtractor):
                     method_entity["aliases"] = []
                     yield method_entity
 
-                # Extract sub-resource accessor fields from __init__
+                # Extract enum constants if this is an Enum subclass
+                enum_const_names: set[str] = set()
+                if self._is_enum_class(actual_node, source_bytes):
+                    for const_entity in self._extract_enum_constants(
+                        actual_node, name, file_path, source_bytes
+                    ):
+                        const_entity["aliases"] = []
+                        enum_const_names.add(const_entity["name"])
+                        yield const_entity
+
+                # Extract sub-resource accessor fields and collect names
+                accessor_names: set[str] = set()
                 for accessor_entity in self._extract_class_accessors(
                     actual_node, name, file_path, source_bytes
                 ):
                     accessor_entity["aliases"] = []
+                    accessor_names.add(accessor_entity["name"])
                     yield accessor_entity
+
+                # Extract remaining public fields as properties
+                skip_names = accessor_names | enum_const_names
+                for field_entity in self._extract_class_fields(
+                    actual_node, name, file_path, source_bytes, skip_names=skip_names
+                ):
+                    field_entity["aliases"] = []
+                    yield field_entity
 
         # Yield all alias records at the end
         yield from alias_records
