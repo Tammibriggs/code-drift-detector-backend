@@ -23,6 +23,8 @@ from app.doc_extraction.extractor import extract_doc_references
 from app.reconciliation.resolver import resolve_doc_references, ResolvedLink
 from app.scanner.package_resolver import build_package_map, get_package_uri
 from app.constants import LANGUAGE_MAPPING
+from app.doc_extraction.post_processing import refine_context_references
+from app.doc_extraction.post_processing import resolve_cross_page_variables
 
 EXTRACTORS = [
     TypeScriptExtractor(),
@@ -192,96 +194,17 @@ async def main():
     # ============================================================
     print("\nStep 3: Performing cross-page variable resolution...")
     
-    # Build a global index: variableName -> list of candidate refs that define it
-    global_var_index: Dict[str, List[Dict]] = {}
-    for ref in doc_refs:
-        var_str = ref.get("variableName") or ""
-        if not var_str:
-            continue
-        varnames = [v.strip() for v in var_str.split(",") if v.strip()]
-        for vn in varnames:
-            if vn not in global_var_index:
-                global_var_index[vn] = []
-            global_var_index[vn].append(ref)
-
-    # Build per-page index: filePath -> set of variableNames defined on that page
-    page_var_index: Dict[str, set[str]] = {}
-    for ref in doc_refs:
-        file_path = str(ref.get("filePath", ""))
-        var_str = ref.get("variableName") or ""
-        if not var_str:
-            continue
-        if file_path not in page_var_index:
-            page_var_index[file_path] = set()
-        for vn in (v.strip() for v in var_str.split(",") if v.strip()):
-            page_var_index[file_path].add(vn)
-
-    # Index refs by ID for O(1) parent resolution
-    refs_by_id = {r["_id"]: r for r in doc_refs}
-
-    resolved_count = 0
-    for ref in doc_refs:
-        # Only consider unknown/lowercase first segments in chains
-        if ref.get("probableKind") != "unknown":
-            continue
-        if ref.get("parent") is not None:
-            continue
-        first_seg = ref.get("firstSegment") or ref.get("rawText")
-        if not first_seg or not first_seg[0].islower():
-            continue
-
-        # Check if this firstSegment is already resolved on the same page
-        file_path = str(ref.get("filePath", ""))
-        if first_seg in (page_var_index.get(file_path) or set()):
-            continue  # Already resolved locally by extractor
-
-        ref_lang = ref.get("codeBlockLanguage")
-
-        # Search globally for most popular variableName match
-        candidates_global = global_var_index.get(first_seg, [])
-        if not candidates_global:
-            continue
-
-        if ref_lang:
-            candidates_global = [cand for cand in candidates_global if cand.get("codeBlockLanguage") == ref_lang]
-            if not candidates_global:
-                continue
-
-        # Pick the most popular — grouped by rawText + isDestructured,
-        # choose the combination that appears most across all pages
-        pop_counter: Counter[tuple] = Counter()
-        for cand in candidates_global:
-            key = (cand.get("rawText", ""), bool(cand.get("isDestructured")))
-            pop_counter[key] += 1
-
-        (popular_raw, is_destructured), _ = pop_counter.most_common(1)[0]
-        # Find the actual ref object for that popular match (pick first occurrence)
-        popular_ref = next(
-            (c for c in candidates_global
-             if c.get("rawText") == popular_raw
-             and bool(c.get("isDestructured")) == is_destructured),
-            None
-        )
-        if not popular_ref:
-            continue
-
-        if is_destructured:
-            # Destructured: don't change rawText, only update parent to point to the popular ref
-            ref["parent"] = popular_ref["_id"]
-        else:
-            # Non-destructured: update rawText and parent to match the popular ref
-            ref["rawText"] = popular_raw
-            ref["probableKind"] = popular_ref.get("probableKind", ref["probableKind"])
-            ref["parent"] = popular_ref["parent"]
-
-        # Only code block references should inherit the packageURI
-        if ref.get("extractionSource") == "code_block":
-            ref["packageURI"] = popular_ref.get("packageURI")
-        
-        resolved_count += 1
+    resolved_count = resolve_cross_page_variables(doc_refs)
 
     if resolved_count > 0:
         print(f"  Resolved {resolved_count} cross-page variables.")
+
+    # ============================================================
+    # Step 3.5: Context Refinement
+    # ============================================================
+    print("\nStep 3.5: Refining context references...")
+    refine_context_references(doc_refs)
+    print("  Context spheres deduplicated and normalized.")
 
     print(f"\nStep 4: Resolving references...")
     results = await resolve_doc_references(doc_refs, entities, languages=languages, use_llm_fallback=False)
@@ -355,6 +278,7 @@ async def main():
             
         if "surroundingText" in c_ref: del c_ref["surroundingText"]
         if "context" in c_ref: del c_ref["context"]
+        if "extractionIndex" in c_ref: del c_ref['extractionIndex']
         # if "_id" in c_ref:
         #     del c_ref["_id"]
 

@@ -189,9 +189,18 @@ def _normalize_ts_language(lang: str) -> str:
     mapping = {
         "ts": "typescript", "js": "javascript", "py": "python",
         "golang": "go", "rb": "ruby",
-        "jsx": "tsx", "tsx": "tsx"
+        "jsx": "tsx", "tsx": "tsx",
+        "mts": "typescript", "cts": "typescript",
+        "mjs": "javascript", "cjs": "javascript"
     }
     return mapping.get(lang, lang)
+
+def _get_framework(tags: Optional[List[str]]) -> Optional[str]:
+    if not tags: return None
+    for t in tags:
+        if t.lower() in FRAMEWORK_MAPPING:
+            return t.lower()
+    return None
 
 def split_chain(text: str) -> List[str]:
     """Split dot-separated string into components, respecting parentheses."""
@@ -292,9 +301,11 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
         refs.append(ref)
         parent_id = term_id
 
-    # Populate immediate context mutually
-    for ref in refs:
-        ref["context"]["immediate"] = [tid for tid in chain_ids if tid != ref["_id"]]
+    # Populate immediate context mutually, sorted by proximity
+    for i, ref in enumerate(refs):
+        immediate_tids = [tid for tid in chain_ids if tid != ref["_id"]]
+        immediate_tids.sort(key=lambda tid: abs(chain_ids.index(tid) - i))
+        ref["context"]["immediate"] = immediate_tids
 
     # Mark the full chain text as seen to avoid duplicate entire chains
     seen.add(chain_text)
@@ -624,7 +635,7 @@ def _extract_code_block_with_ast(
                         if parent_node and parent_node.type == "await_expression":
                             parent_node = parent_node.parent
                         
-                        if parent_node and parent_node.type in ("variable_declarator", "assignment_expression", "assignment", "short_var_declaration"):
+                        if parent_node and parent_node.type in ("variable_declarator", "assignment_expression", "assignment", "short_var_declaration", "public_field_definition"):
                             var_node = parent_node.child_by_field_name("name") or parent_node.child_by_field_name("left")
                             if var_node:
                                 if var_node.type in ("object_pattern", "array_pattern", "pattern_list"):
@@ -683,7 +694,7 @@ def _extract_code_block_with_ast(
                     if ref:
                         # Find assignment left side
                         parent_node = node.parent
-                        if parent_node and parent_node.type in ("variable_declarator", "assignment_expression", "assignment", "short_var_declaration"):
+                        if parent_node and parent_node.type in ("variable_declarator", "assignment_expression", "assignment", "short_var_declaration", "public_field_definition"):
                             var_node = parent_node.child_by_field_name("name") or parent_node.child_by_field_name("left")
                             if var_node:
                                 if var_node.type in ("object_pattern", "array_pattern", "pattern_list"):
@@ -900,6 +911,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         extractor = _extract_code_block_with_ast if lang_canonical in AST_SUPPORTED_LANGUAGES else _extract_code_block_with_regex
         for ref in extractor(code_body, lang_canonical, block_line + 1, section_heading, surrounding):
             ref["codeBlockLanguage"] = display_lang
+            ref["codeBlockTags"] = tokens
             seen_terms.add(ref["rawText"])  # Prevent inline dupes
             all_refs.append(ref)
 
@@ -939,6 +951,10 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
     # Sort references by line number first so we can resolve variables to their closest preceding definition
     all_refs.sort(key=lambda x: x["lineStart"])
 
+    # Record true extraction order before sorting
+    for i, ref in enumerate(all_refs):
+        ref["extractionIndex"] = i
+
     # Build maps for local and global context
     global_ids = [r["_id"] for r in all_refs]
     local_map = {}
@@ -950,7 +966,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
 
     # Resolve variables to Type definitions or function call (e.g. client -> Freeapiapp, agent -> createAgent({ model, tools: []});)
     for r in all_refs:
-        if r["probableKind"] == "unknown" and r["parent"] is None and r["rawText"][0].islower():
+        if (r["probableKind"] == "unknown" or r['probableKind'] == 'callable') and r["parent"] is None and r["rawText"][0].islower():
             # First term in a chain, lowercase — likely an instantiated variable
             sh = r["sectionHeading"] or "UNKNOWN"
             # Get candidates preceding or at the current line, and reverse to check closest first
@@ -961,18 +977,66 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             
             def _check_candidates(candidates):
                 nonlocal resolved_term, resolved_kind, resolved_pkg, resolved_parent
+                
+                best_cand = None
+                best_score = -1
+                
+                r_fw = _get_framework(r.get("codeBlockTags"))
+                r_source = r.get("extractionSource")
+
+                r_lang = r.get("codeBlockLanguage")
+
                 for cand in candidates:
                     if cand["_id"] == r["_id"]: continue
+                    
+                    cand_lang = cand.get("codeBlockLanguage")
+                    if r_lang and cand_lang and r_lang != cand_lang:
+                        continue
+                        
                     varnames = (cand.get("variableName") or "").split(",")
-                    if r["rawText"] in [v.strip() for v in varnames] and (r["firstSegment"] is None or r["rawText"] == r["firstSegment"]):
-                        if not cand.get("isDestructured"):
-                            resolved_term = cand["rawText"]
-                            resolved_kind = cand['probableKind']
-                            resolved_parent = cand["parent"]
-                            resolved_pkg = cand.get("packageURI")
+                    # Extract base name to handle callables (e.g., "useStream('<user-id>')")
+                    raw_name = r["rawText"].split('(')[0].strip()
+                    
+                    if raw_name in [v.strip() for v in varnames] and (r["firstSegment"] is None or r["rawText"] == r["firstSegment"]):
+                        cand_fw = _get_framework(cand.get("codeBlockTags"))
+                        
+                        # Scoring logic
+                        score = 0
+                        if r_fw and cand_fw:
+                            if r_fw == cand_fw:
+                                score = 3 # Exact framework match
+                            else:
+                                continue # Conflict: different frameworks
+                        elif r_fw and not cand_fw:
+                            score = 2 # Specific usage matches generic assignment
+                        elif not r_fw and cand_fw:
+                            # Generic usage matches specific assignment
+                            # (Allowed but with low score, and packageURI won't be inherited later)
+                            score = 1
                         else:
-                            resolved_parent = cand["_id"]
-                        return True
+                            score = 2 # Both generic
+
+                        if score > best_score:
+                            best_score = score
+                            best_cand = cand
+                            if score == 3: break # Optimal match found
+
+                if best_cand:
+                    if not best_cand.get("isDestructured"):
+                        resolved_term = best_cand["rawText"]
+                        resolved_kind = best_cand['probableKind']
+                        resolved_parent = best_cand["parent"]
+                        
+                        # Apply packageURI inheritance rules
+                        cand_fw = _get_framework(best_cand.get("codeBlockTags"))
+                        if r_source == "code_block" and not r_fw and cand_fw:
+                            # Generic code block matching specific assignment -> NO packageURI
+                            resolved_pkg = None
+                        else:
+                            resolved_pkg = best_cand.get("packageURI")
+                    else:
+                        resolved_parent = best_cand["_id"]
+                    return True
                 return False
 
             # 1. Search local preceding
@@ -981,18 +1045,18 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             _check_candidates(local_preceding)
 
             # 2. Search local succeeding
-            if not resolved_term and not resolved_pkg:
+            if not resolved_term and not resolved_pkg and not resolved_parent:
                 local_succeeding = [cand for cand in all_refs if cand["_id"] in local_map[sh] and cand["lineStart"] > r["lineStart"]]
                 _check_candidates(local_succeeding)
             
             # 3. Search global preceding
-            if not resolved_term and not resolved_pkg:
+            if not resolved_term and not resolved_pkg and not resolved_parent:
                 global_preceding = [cand for cand in all_refs if cand["lineStart"] <= r["lineStart"]]
                 global_preceding.reverse()
                 _check_candidates(global_preceding)
                 
             # 4. Search global succeeding
-            if not resolved_term and not resolved_pkg:
+            if not resolved_term and not resolved_pkg and not resolved_parent:
                 global_succeeding = [cand for cand in all_refs if cand["lineStart"] > r["lineStart"]]
                 _check_candidates(global_succeeding)
             
@@ -1002,6 +1066,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             
             if resolved_parent:
                 r["parent"] = resolved_parent
+                r['context']['immediate'].append(resolved_parent)
             
             if resolved_pkg and r.get("extractionSource") == "code_block":
                 r["packageURI"] = resolved_pkg 
@@ -1020,12 +1085,20 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                 root_id = parent_map[root_id]
             r["rootParentId"] = root_id
 
-
     # all_refs is already sorted by lineStart above
+    id_to_index = {r["_id"]: r["extractionIndex"] for r in all_refs}
 
     # Assign contexts to each ref
     for r in all_refs:
         sh = r["sectionHeading"] or "UNKNOWN"
-        r["context"]["local"] = [tid for tid in local_map[sh] if tid != r["_id"]]
-        r["context"]["global"] = [tid for tid in global_ids if tid != r["_id"]]
+        target_idx = r["extractionIndex"]
+
+        local_tids = [tid for tid in local_map[sh] if tid != r["_id"]]
+        local_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
+        r["context"]["local"] = local_tids
+        
+        global_tids = [tid for tid in global_ids if tid != r["_id"]]
+        global_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
+        r["context"]["global"] = global_tids
+        
         yield r

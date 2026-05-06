@@ -29,7 +29,7 @@ ARGPARSE_IMPORT_RE = re.compile(r"""import\s+argparse|from\s+argparse\s+import""
 COBRA_IMPORT_RE = re.compile(r""""github\.com/spf13/cobra""")
 
 # File extensions each sub-extractor handles
-JS_TS_EXTENSIONS = (".ts", ".js", ".mjs", ".tsx", ".jsx")
+JS_TS_EXTENSIONS = (".ts", ".js", ".mjs", ".tsx", ".jsx", ".mts", ".cts", ".cjs")
 PYTHON_EXTENSIONS = (".py",)
 GO_EXTENSIONS = (".go",)
 

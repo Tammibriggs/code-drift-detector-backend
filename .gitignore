@@ -16,12 +16,11 @@ pipeline_report.txt
 evaluation_report.txt
 RecoDoc-split.pdf
 evaluate.py
-run_pipeline.py
 resolution_report.txt
 test.md
+test2.md
 test-src.ts
 test-src.js
-ground_truth.json
 
 # Virtual environments
 .venv

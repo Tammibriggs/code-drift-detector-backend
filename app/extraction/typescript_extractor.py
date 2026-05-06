@@ -11,7 +11,7 @@ from app.extraction.internal_filters import is_internal_name, is_internal_path, 
 
 
 # File extensions this extractor handles
-TS_EXTENSIONS = {".ts", ".tsx", ".js", ".jsx", ".mjs"}
+TS_EXTENSIONS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".cts", ".cjs"}
 
 # Directories/patterns to skip
 SKIP_PATTERNS = [

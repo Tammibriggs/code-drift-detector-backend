@@ -46,6 +46,7 @@ def resolve_refs(extracted_path, ground_truth_path, output_path):
             entry.get('probableKind'),
             entry.get('parent'),
             entry.get('firstSegment'),
+            entry.get('codeBlockLanguage'),
             entry.get('packageURI')
         )
         # Store resolutions if they exist and are not empty
@@ -71,6 +72,7 @@ def resolve_refs(extracted_path, ground_truth_path, output_path):
             ref.get('probableKind'),
             ref.get('parent'),
             ref.get('firstSegment'),
+            ref.get('codeBlockLanguage'),
             ref.get('packageURI')
         )
         
