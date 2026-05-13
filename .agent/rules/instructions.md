@@ -6,7 +6,7 @@ trigger: always_on
 
 ## Comments
 - Always add comments to make the code easier to understand.
-- Comments should explain why the code does, why it exist, any tricky logic.
+- Comments should explain what the code does, why it exist, any tricky logic.
 
 
 ##  Code Entity Extractors (/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/app/extraction)

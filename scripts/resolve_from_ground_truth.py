@@ -34,20 +34,25 @@ def resolve_refs(extracted_path, ground_truth_path, output_path):
         ground_truth = json.load(f)
     
     # Create a lookup map from ground truth
-    # Match criteria: rawText, probableKind, parent, firstSegment, packageURI
+    # Match criteria: rawText, probableKind, parent, firstSegment, codeBlockLanguage, packageURI, codeBlockTags
     lookup = {}
     for entry in ground_truth:
         # Extract base terms for rawText and parent
         entry['rawText'] = normalize_term(entry.get('rawText'))
         entry['parent'] = normalize_term(entry.get('parent'))
         
+        tags = entry.get('codeBlockTags') or []
+        if isinstance(tags, list):
+            tags = tuple(sorted(tags))
+
         key = (
             entry.get('rawText'),
             entry.get('probableKind'),
             entry.get('parent'),
             entry.get('firstSegment'),
             entry.get('codeBlockLanguage'),
-            entry.get('packageURI')
+            entry.get('packageURI'),
+            tags
         )
         # Store resolutions if they exist and are not empty
         if 'resolutions' in entry and entry['resolutions']:
@@ -67,13 +72,18 @@ def resolve_refs(extracted_path, ground_truth_path, output_path):
         if 'resolutions' not in ref:
             ref['resolutions'] = []
 
+        tags = ref.get('codeBlockTags') or []
+        if isinstance(tags, list):
+            tags = tuple(sorted(tags))
+
         key = (
             ref.get('rawText'),
             ref.get('probableKind'),
             ref.get('parent'),
             ref.get('firstSegment'),
             ref.get('codeBlockLanguage'),
-            ref.get('packageURI')
+            ref.get('packageURI'),
+            tags
         )
         
         if key in lookup:

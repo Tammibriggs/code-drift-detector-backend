@@ -24,6 +24,36 @@ FENCED_BLOCK_RE = re.compile(
 
 RE_SCRIPT = re.compile(r"<script[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 
+# Curly-brace expression in template/markup regions: {expression}
+# Captures the content between { and } at depth 0 (non-nested).
+# Used for JSX, Svelte, Solid, Astro, etc.
+RE_CURLY_EXPR = re.compile(r"(?<!\$)\{([^{}]+?)\}")
+
+# Quoted-attribute bindings in template/markup regions.
+# Captures Vue (:attr="expr", v-bind:attr="expr"),
+# Angular ([attr]="expr", (event)="expr"), and generic bind:attr="expr".
+RE_QUOTED_ATTR_BINDING = re.compile(
+    r'(?:'
+    r'(?:v-bind)?:[a-zA-Z][\w.-]*'    # Vue: :attr or v-bind:attr
+    r'|\[[a-zA-Z][\w.]*\]'             # Angular property: [attr]
+    r'|\([a-zA-Z][\w.]*\)'             # Angular event: (event)
+    r'|bind:[a-zA-Z][\w.-]*'           # Generic: bind:attr
+    r')'
+    r'='
+    r'"([^"]+)"',                       # Capture the quoted value
+    re.DOTALL,
+)
+
+# Vue structural / event directives that carry expression values.
+# Group 1: the directive name (for, model, if, show, on:event, etc.)
+# Group 2: the quoted expression value.
+RE_VUE_DIRECTIVE = re.compile(
+    r'v-([a-zA-Z][\w:.-]*)'
+    r'='
+    r'"([^"]+)"',
+    re.DOTALL,
+)
+
 # Markdown heading pattern (ATX style: # Heading, ## Heading, etc.)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
 
@@ -203,28 +233,44 @@ def _get_framework(tags: Optional[List[str]]) -> Optional[str]:
     return None
 
 def split_chain(text: str) -> List[str]:
-    """Split dot-separated string into components, respecting parentheses."""
+    """Split dot-separated string into components, respecting parentheses.
+
+    Handles optional chaining (`?.`) by treating `?.` as a separator just like `.`,
+    and strips trailing `?` from segment names (e.g. `values?` -> `values`).
+    """
     parts = []
     current = []
     depth = 0
-    for char in text:
+    i = 0
+    while i < len(text):
+        char = text[i]
         if char == '(':
             depth += 1
+            current.append(char)
         elif char == ')':
             depth -= 1
+            current.append(char)
+        elif char == '?' and i + 1 < len(text) and text[i + 1] == '.' and depth == 0:
+            # Optional chain `?.` -- treat as a dot separator, skip both chars
+            parts.append("".join(current))
+            current = []
+            i += 2
+            continue
         elif char == '.' and depth == 0:
             parts.append("".join(current))
             current = []
-            continue
-        current.append(char)
+        else:
+            current.append(char)
+        i += 1
     parts.append("".join(current))
-    return [p.strip() for p in parts if p.strip()]
+    # Strip trailing `?` from each segment (leftover optional chain markers)
+    return [p.strip().rstrip("?") for p in parts if p.strip().rstrip("?")]
 
 def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None) -> Optional[DocRefDict]:
     if imported_names is None: imported_names = {}
-    if raw_text in seen or _is_noise_term(raw_text):
+    if (raw_text, line_offset) in seen or _is_noise_term(raw_text):
         return None
-    seen.add(raw_text)
+    seen.add((raw_text, line_offset))
     term_id = uuid.uuid4().hex
     base_raw = raw_text.split('(')[0]
     return {
@@ -249,6 +295,8 @@ def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], 
 def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None) -> List[DocRefDict]:
     """Splits a member access string into multiple terms forming a term list."""
     if imported_names is None: imported_names = {}
+    if (chain_text, line_offset) in seen:
+        return []
     parts = split_chain(chain_text)
     refs = []
     parent_id = None
@@ -308,7 +356,7 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
         ref["context"]["immediate"] = immediate_tids
 
     # Mark the full chain text as seen to avoid duplicate entire chains
-    seen.add(chain_text)
+    seen.add((chain_text, line_offset))
     return refs
 
 
@@ -385,8 +433,15 @@ def _extract_inline_call_args(
 
 # ==================== AST-based code block extraction ====================
 
-def _extract_imports(root_node, source_bytes: bytes, language: str) -> dict:
+def _extract_imports(root_node, source_bytes: bytes, language: str, import_nodes: list = None) -> dict:
+    if import_nodes is None: import_nodes = []
     imported_names = {}
+    
+    def add_import(name, pkg_uri, node):
+        imported_names[name] = pkg_uri
+        if node:
+            import_nodes.append((name, pkg_uri, node.start_byte))
+
     code_text = source_bytes.decode("utf-8", errors="replace")
 
     # Pre-process script tags for Vue/Svelte if language is TSX/JSX
@@ -400,12 +455,12 @@ def _extract_imports(root_node, source_bytes: bytes, language: str) -> dict:
                     _ts_parser = _get_parser("typescript")
                     _inner_bytes = inner_code.encode("utf-8")
                     _inner_tree = _ts_parser.parse(_inner_bytes)
-                    _inner_imports = _extract_imports(_inner_tree.root_node, _inner_bytes, "typescript")
+                    _inner_imports = _extract_imports(_inner_tree.root_node, _inner_bytes, "typescript", import_nodes)
                     imported_names.update(_inner_imports)
                 except Exception:
                     pass
         # Strip script tags from code_text to avoid double processing or parse errors
-        code_text = RE_SCRIPT.sub(lambda m: " " * (m.end() - m.start()), code_text)
+        code_text = RE_SCRIPT.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)), code_text)
         # Update source_bytes and we'll re-parse if needed? 
         # Actually, the caller passed root_node which was already parsed.
         # This is tricky because root_node is already bound to old bytes.
@@ -434,11 +489,11 @@ def _extract_imports(root_node, source_bytes: bytes, language: str) -> dict:
                         if child.type == "import_clause":
                             for sub in child.children:
                                 if sub.type == "identifier":
-                                    imported_names[_node_text(sub)] = pkg_uri
+                                    add_import(_node_text(sub), pkg_uri, sub)
                                 elif sub.type == "namespace_import":
                                     id_node = sub.child_by_field_name("alias") or sub.children[-1]
                                     if id_node and id_node.type == "identifier":
-                                        imported_names[_node_text(id_node)] = pkg_uri
+                                        add_import(_node_text(id_node), pkg_uri, id_node)
                                 elif sub.type == "named_imports":
                                     for spec in sub.children:
                                         if spec.type == "import_specifier":
@@ -452,9 +507,9 @@ def _extract_imports(root_node, source_bytes: bytes, language: str) -> dict:
                                                 alias_node = id_nodes[1]
                                                 
                                             if alias_node:
-                                                imported_names[_node_text(alias_node)] = pkg_uri
+                                                add_import(_node_text(alias_node), pkg_uri, alias_node)
                                             elif name_node:
-                                                imported_names[_node_text(name_node)] = pkg_uri
+                                                add_import(_node_text(name_node), pkg_uri, name_node)
                 
                 # Skip jsx_element because we already handled <script> tags via regex above.
                 # Other JSX elements are ignored for import extraction.
@@ -470,22 +525,22 @@ def _extract_imports(root_node, source_bytes: bytes, language: str) -> dict:
                 pkg_uri = _node_text(module_nodes[0])
                 for child in node.children:
                     if child.type == "dotted_name" and child != module_nodes[0]:
-                        imported_names[_node_text(child)] = pkg_uri
+                        add_import(_node_text(child), pkg_uri, child)
                     elif child.type == "aliased_import":
                         alias_node = child.child_by_field_name("alias")
                         if alias_node:
-                            imported_names[_node_text(alias_node)] = pkg_uri
+                            add_import(_node_text(alias_node), pkg_uri, alias_node)
             elif node.type == "import_statement":
                 for child in node.children:
                     if child.type == "dotted_name":
                         pkg_uri = _node_text(child)
-                        imported_names[pkg_uri] = pkg_uri
-                        imported_names[pkg_uri.split(".")[0]] = pkg_uri
+                        add_import(pkg_uri, pkg_uri, child)
+                        add_import(pkg_uri.split(".")[0], pkg_uri, child)
                     elif child.type == "aliased_import":
                         name_node = child.child_by_field_name("name") or child.children[0]
                         alias_node = child.child_by_field_name("alias")
                         if name_node and alias_node:
-                            imported_names[_node_text(alias_node)] = _node_text(name_node)
+                            add_import(_node_text(alias_node), _node_text(name_node), alias_node)
     elif language in ["go", "golang"]:
         for node in root_node.children:
             if node.type == "import_declaration":
@@ -500,9 +555,9 @@ def _extract_imports(root_node, source_bytes: bytes, language: str) -> dict:
                     if path_node:
                         pkg_uri = _node_text(path_node).strip("'\"")
                         if alias_node:
-                            imported_names[_node_text(alias_node)] = pkg_uri
+                            add_import(_node_text(alias_node), pkg_uri, alias_node)
                         else:
-                            imported_names[pkg_uri.split("/")[-1]] = pkg_uri
+                            add_import(pkg_uri.split("/")[-1], pkg_uri, path_node)
 
                 for child in node.children:
                     if child.type == "import_spec":
@@ -517,7 +572,7 @@ def _extract_imports(root_node, source_bytes: bytes, language: str) -> dict:
                 for child in node.children:
                     if child.type == "scoped_identifier":
                         pkg_uri = _node_text(child)
-                        imported_names[pkg_uri.split(".")[-1]] = pkg_uri
+                        add_import(pkg_uri.split(".")[-1], pkg_uri, child)
     elif language in ["ruby", "rb"]:
         for node in root_node.children:
             if node.type == "call":
@@ -534,12 +589,209 @@ def _extract_imports(root_node, source_bytes: bytes, language: str) -> dict:
                                     pass # Skipping direct URI assignment for Ruby for now
     return imported_names
 
+# ==================== Template binding extraction ====================
+
+def _process_template_expression(
+    expr: str,
+    line_offset: int,
+    section_heading: Optional[str],
+    surrounding_text: str,
+    seen: set,
+    imported_names: dict,
+) -> List[DocRefDict]:
+    """
+    Process a single template expression string and emit doc references.
+    Handles dot-chains, callables, and plain identifiers.
+    Strips Svelte reactive prefixes ($) before validation.
+    """
+    refs: List[DocRefDict] = []
+    expr = expr.strip()
+    if not expr:
+        return refs
+
+    # Strip Svelte reactive prefix ($) for lookup, but keep original for rawText
+    clean_expr = expr.lstrip("$") if expr.startswith("$") else expr
+
+    # Skip expressions already extracted by the AST walker to avoid duplicates
+    if (clean_expr, line_offset) in seen:
+        return refs
+
+    if not clean_expr or not _is_valid_code_term(clean_expr):
+        return refs
+
+    # Emit via chain splitter for dot-chains and callables
+    if "." in clean_expr or "(" in clean_expr:
+        refs.extend(
+            _emit_term_chain(
+                clean_expr, line_offset, section_heading,
+                surrounding_text, "code_block", seen, imported_names
+            )
+        )
+    else:
+        # Plain identifier
+        ref = _emit_base(
+            clean_expr, line_offset, section_heading,
+            surrounding_text, "code_block", seen, imported_names
+        )
+        if ref:
+            refs.append(ref)
+
+    return refs
+
+
+def _extract_curly_brace_expressions(
+    code_body: str,
+    line_offset: int,
+    section_heading: Optional[str],
+    surrounding_text: str,
+    seen: set,
+    imported_names: dict,
+) -> Iterator[DocRefDict]:
+    """
+    Extract code references from curly-brace expressions ({expr}) in template regions.
+    Covers JSX, Svelte, Solid, Astro, etc. Runs on the post-script-stripped code body
+    so only template/markup content is scanned.
+
+    Skips:
+    - Arrow functions (=>): handled by AST or not extractable as standalone refs
+    - Object literals (containing ':'): not code references
+    - String literals (starting with quote): not code identifiers
+    - HTML tags (starting with <): nested markup
+    """
+    for match in RE_CURLY_EXPR.finditer(code_body):
+        inner = match.group(1).strip()
+        if not inner:
+            continue
+
+        # Skip arrow functions — extract the callable body instead
+        if "=>" in inner:
+            # For patterns like `() => stop()` or `() => joinStream(savedRunId)`,
+            # extract the expression after the arrow
+            arrow_idx = inner.index("=>")
+            body = inner[arrow_idx + 2:].strip()
+            if body:
+                term_line = line_offset + code_body[:match.start()].count("\n")
+                for ref in _process_template_expression(
+                    body, term_line, section_heading, surrounding_text, seen, imported_names
+                ):
+                    yield ref
+            continue
+
+        # Skip object literals (key: value patterns)
+        if ":" in inner and not inner.startswith("$"):
+            continue
+
+        # Skip string literals
+        if inner.startswith(('"', "'", "`")):
+            continue
+
+        # Skip HTML tags
+        if inner.startswith("<"):
+            continue
+
+        term_line = line_offset + code_body[:match.start()].count("\n")
+        for ref in _process_template_expression(
+            inner, term_line, section_heading, surrounding_text, seen, imported_names
+        ):
+            yield ref
+
+
+def _extract_quoted_attr_bindings(
+    code_body: str,
+    line_offset: int,
+    section_heading: Optional[str],
+    surrounding_text: str,
+    seen: set,
+    imported_names: dict,
+) -> Iterator[DocRefDict]:
+    """
+    Extract code references from quoted-attribute bindings in template regions.
+    Covers Vue (:attr="expr"), Angular ([attr]="expr", (event)="expr"),
+    and generic bind:attr="expr".
+
+    Normal HTML attributes never use these prefixes, so any match
+    contains a code expression in its quoted value.
+    """
+    for match in RE_QUOTED_ATTR_BINDING.finditer(code_body):
+        value = match.group(1).strip()
+        if not value:
+            continue
+
+        # Skip string literals and pure numbers
+        if value.startswith(('"', "'", "`")) or value.replace(".", "").isdigit():
+            continue
+
+        # Skip HTML content
+        if value.startswith("<"):
+            continue
+
+        term_line = line_offset + code_body[:match.start()].count("\n")
+        for ref in _process_template_expression(
+            value, term_line, section_heading, surrounding_text, seen, imported_names
+        ):
+            yield ref
+
+
+def _extract_vue_directives(
+    code_body: str,
+    line_offset: int,
+    section_heading: Optional[str],
+    surrounding_text: str,
+    seen: set,
+    imported_names: dict,
+) -> Iterator[DocRefDict]:
+    """
+    Extract code references from Vue structural/event directives.
+
+    Handles:
+    - v-for="item in expr" / "(item, idx) in expr" → extract the iterable `expr`
+    - v-model, v-if, v-show, v-on:event, etc. → extract the quoted expression directly
+
+    These are not matched by RE_QUOTED_ATTR_BINDING (which only covers shorthand
+    :attr / [attr] / (event) forms) but still carry meaningful code expressions.
+    """
+    for match in RE_VUE_DIRECTIVE.finditer(code_body):
+        directive = match.group(1)  # e.g. "for", "model", "if", "on:click"
+        value = match.group(2).strip()
+        if not value:
+            continue
+
+        term_line = line_offset + code_body[:match.start()].count("\n")
+
+        if directive == "for":
+            # v-for syntax: "item in expr" or "(item, idx) in expr"
+            # Only the iterable expression (after `in`) is a code reference.
+            in_idx = value.find(" in ")
+            if in_idx == -1:
+                continue
+            iterable = value[in_idx + 4:].strip()
+            if not iterable:
+                continue
+            for ref in _process_template_expression(
+                iterable, term_line, section_heading, surrounding_text, seen, imported_names
+            ):
+                yield ref
+        else:
+            # All other v-* directives: the value is a direct expression
+            # Skip string literals and pure numbers
+            if value.startswith(('"', "'", "`")) or value.replace(".", "").isdigit():
+                continue
+            # Skip HTML content
+            if value.startswith("<"):
+                continue
+            for ref in _process_template_expression(
+                value, term_line, section_heading, surrounding_text, seen, imported_names
+            ):
+                yield ref
+
+
 def _extract_code_block_with_ast(
     code_body: str,
     language: str,
     line_offset: int,
     section_heading: Optional[str],
     surrounding_text: str,
+    code_block_tags: Optional[List[str]] = None,
 ) -> Iterator[DocRefDict]:
     # Recursively handle <script> tags for frameworks using SFC (Vue, Svelte)
     # We use regex because TSX parser is fragile inside script tags with generic types.
@@ -555,7 +807,7 @@ def _extract_code_block_with_ast(
                     section_heading, surrounding_text
                 )
         # Strip script tags to avoid double processing in the main AST walk
-        code_body = RE_SCRIPT.sub(lambda m: " " * (m.end() - m.start()), code_body)
+        code_body = RE_SCRIPT.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)), code_body)
 
     try:
         from tree_sitter_languages import get_parser
@@ -568,8 +820,16 @@ def _extract_code_block_with_ast(
     tree = parser.parse(code_body.encode("utf-8"))
     root = tree.root_node
     source_bytes = code_body.encode("utf-8")
-    imported_names = _extract_imports(root, source_bytes, ts_lang)
-    seen: set[str] = set()
+    import_nodes = []
+    imported_names = _extract_imports(root, source_bytes, ts_lang, import_nodes)
+    seen: set = set()
+
+    for name, pkg_uri, start_byte in import_nodes:
+        row = source_bytes[:start_byte].count(b'\n')
+        term_line = line_offset + row
+        ref = _emit_base(name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+        if ref:
+            yield ref
 
     def _extract_identifiers_from_pattern(node) -> List[str]:
         """Extract all nested identifier names from a destructuring pattern (object/array)."""
@@ -658,26 +918,68 @@ def _extract_code_block_with_ast(
                     visited.add(args_node.id)
                 continue
 
+            # --- TypeScript 'as' cast expressions: extract the inner expression ---
+            elif node.type == "as_expression":
+                # The value being cast (left side) is the first child
+                inner_node = None
+                for child in node.children:
+                    if child.type not in ("as",) and "type" not in child.type:
+                        inner_node = child
+                        break
+                if inner_node:
+                    stack.append(inner_node)
+                continue
+
             # --- Member/attribute access without call ---
             elif node.type in ("member_expression", "attribute", "selector_expression"):
                 parent = node.parent
                 is_call_function = (parent and parent.type in ("call_expression", "call") and parent.child_by_field_name("function") == node)
                 if not is_call_function:
-                    chain_text = _node_text(node)
-                    term_line = line_offset + node.start_point[0]
-                    for ref in _emit_term_chain(chain_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names):
-                        yield ref
+                    # Check if the object side is a parenthesized_expression (e.g. `(expr as T)?.prop`).
+                    # In that case, descend into the parenthesized child and emit only the trailing
+                    # property name, rather than the messy full chain text.
+                    obj_child = node.child_by_field_name("object")
+                    if obj_child and obj_child.type == "parenthesized_expression":
+                        # Push the parenthesized child back to be processed (will hit as_expression handler)
+                        stack.append(obj_child)
+                        # Emit just the property name portion
+                        prop_child = node.child_by_field_name("property")
+                        if prop_child:
+                            prop_text = _node_text(prop_child)
+                            term_line = line_offset + prop_child.start_point[0]
+                            ref = _emit_base(prop_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                            if ref: yield ref
+                        visited.add(node.id)
+                        # Mark only the non-parenthesized parts visited so obj_child is still processed
+                        for child in node.children:
+                            if child != obj_child:
+                                visited.add(child.id)
+                        continue
+                    else:
+                        chain_text = _node_text(node)
+                        term_line = line_offset + node.start_point[0]
+                        for ref in _emit_term_chain(chain_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names):
+                            yield ref
                 _mark_subtree_visited(node, visited)
                 continue
 
-            # --- Type identifiers ---
+            # --- Type identifiers (including in parameter type annotations) ---
             elif node.type in ("type_identifier", "type_annotation", "generic_type", "class_type"):
                 type_text = _node_text(node)
                 base_type = type_text.split("<")[0].strip() if "<" in type_text else type_text
+                # Strip leading ': ' from type annotations
+                if base_type.startswith(":"):
+                    base_type = base_type[1:].strip()
+                # Strip trailing [] for array types (e.g., ThreadState[])
+                base_type = base_type.rstrip("[]")
                 if base_type and base_type[0].isupper():
                     term_line = line_offset + node.start_point[0]
                     ref = _emit_base(base_type, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
                     if ref: yield ref
+                # Always descend into type nodes to find nested type_identifiers
+                for child in reversed(node.children):
+                    stack.append(child)
+                continue
 
             # --- New expressions: new ClassName(...) with variable capture ---
             elif node.type in ("new_expression", "object_creation_expression"):
@@ -715,7 +1017,7 @@ def _extract_code_block_with_ast(
                         _mark_subtree_visited(node, visited)
                         continue
             
-            # --- Skip class/function declarations entirely except for their bodies ---
+            # --- Skip class/function declarations except for their bodies AND parameter types ---
             elif node.type in (
                 "class_declaration",
                 "interface_declaration",
@@ -735,6 +1037,10 @@ def _extract_code_block_with_ast(
                             break
                 if body_node:
                     stack.append(body_node)
+                # Also descend into formal_parameters to capture type annotations
+                params_node = node.child_by_field_name("parameters")
+                if params_node:
+                    stack.append(params_node)
                 continue
 
             for child in reversed(node.children):
@@ -748,17 +1054,43 @@ def _extract_code_block_with_ast(
             sub_stack.extend(child.children)
 
     yield from _walk_iterative(root)
-    # # Extract CLI from body
-    # seen_cli = set()
-    # yield from _extract_cli_from_code_block(code_body, line_offset, section_heading, surrounding_text, seen_cli)
+
+    # Extract template binding references from markup regions.
+    # Only runs for languages that can contain template markup (JSX, Vue, Svelte, Angular).
+    # At this point, <script> tags have already been stripped and processed separately,
+    # so code_body only contains template/markup content — no risk of double-extraction.
+    # Determine if template binding extraction should run.
+    # Check both the normalized language and the original code block tags
+    # because framework languages (e.g., angular) get mapped to 'typescript'
+    # during normalization, losing the framework context.
+    template_langs = {"tsx", "jsx", "vue", "svelte", "angular", "react", "next", "nextjs", "solid", "astro"}
+    has_template = (
+        language.lower() in template_langs
+        or _normalize_ts_language(language) in ("tsx", "jsx")
+        or any(t in template_langs for t in (code_block_tags or []))
+    )
+    if has_template:
+        # Curly-brace expressions: {stream.messages}, {$isLoading}, {() => stop()}, etc.
+        yield from _extract_curly_brace_expressions(
+            code_body, line_offset, section_heading, surrounding_text, seen, imported_names
+        )
+        # Quoted-attribute bindings: :messages="stream.messages", [messages]="stream.messages()", etc.
+        yield from _extract_quoted_attr_bindings(
+            code_body, line_offset, section_heading, surrounding_text, seen, imported_names
+        )
+        # Vue structural/event directives: v-for="item in expr", v-model, v-if, v-on:event, etc.
+        yield from _extract_vue_directives(
+            code_body, line_offset, section_heading, surrounding_text, seen, imported_names
+        )
 
 
 # ==================== Regex-based code block extraction (fallback) ====================
 
 def _extract_code_block_with_regex(
-    code_body: str, language: str, line_offset: int, section_heading: Optional[str], surrounding_text: str
+    code_body: str, language: str, line_offset: int, section_heading: Optional[str], surrounding_text: str,
+    code_block_tags: Optional[List[str]] = None,
 ) -> Iterator[DocRefDict]:
-    seen: set[str] = set()
+    seen: set = set()
 
     call_pattern = re.compile(r"\b((?:[a-zA-Z_]\w*\.)*[a-zA-Z_]\w*)\s*\(")
     for match in call_pattern.finditer(code_body):
@@ -773,20 +1105,20 @@ def _extract_code_block_with_regex(
     type_pattern = re.compile(r"\b([A-Z][a-zA-Z0-9]+)\b")
     for match in type_pattern.finditer(code_body):
         term = match.group(1)
-        if term in seen or _is_noise_term(term): continue
+        term_line = line_offset + code_body[:match.start()].count("\n")
+        if (term, term_line) in seen or _is_noise_term(term): continue
         rest = code_body[match.end():].lstrip()
         if rest and rest[0] == "(": continue
-        term_line = line_offset + code_body[:match.start()].count("\n")
         ref = _emit_base(term, term_line, section_heading, surrounding_text, "code_block", seen)
         if ref: yield ref
 
     accessor_pattern = re.compile(r"\b((?:[a-zA-Z_]\w*\.)+[a-zA-Z_]\w*)\b")
     for match in accessor_pattern.finditer(code_body):
         term = match.group(1)
-        if term in seen or _is_noise_term(term): continue
+        term_line = line_offset + code_body[:match.start()].count("\n")
+        if (term, term_line) in seen or _is_noise_term(term): continue
         rest = code_body[match.end():].lstrip()
         if rest and rest[0] == "(": continue
-        term_line = line_offset + code_body[:match.start()].count("\n")
         for ref in _emit_term_chain(term, term_line, section_heading, surrounding_text, "code_block", seen):
             yield ref
 
@@ -909,7 +1241,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         display_lang = LANGUAGE_MAPPING.get(lang_canonical, lang_canonical) if lang_canonical else None
 
         extractor = _extract_code_block_with_ast if lang_canonical in AST_SUPPORTED_LANGUAGES else _extract_code_block_with_regex
-        for ref in extractor(code_body, lang_canonical, block_line + 1, section_heading, surrounding):
+        for ref in extractor(code_body, lang_canonical, block_line + 1, section_heading, surrounding, code_block_tags=tokens):
             ref["codeBlockLanguage"] = display_lang
             ref["codeBlockTags"] = tokens
             seen_terms.add(ref["rawText"])  # Prevent inline dupes
@@ -919,6 +1251,15 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
     for match in INLINE_CODE_RE.finditer(content):
         term = match.group(1).strip()
         offset = match.start()
+
+        # Unwrap surrounding quotes so that e.g. `"pending"` is extracted as `pending`.
+        # This handles string-valued enum/lifecycle literals documented inside backticks.
+        if (
+            len(term) >= 2
+            and term[0] in ('"', "'")
+            and term[-1] == term[0]
+        ):
+            term = term[1:-1].strip()
 
         # Discard trailing brackets for type-like array annotations (e.g. BaseMessage[])
         if term and term[0].isupper():

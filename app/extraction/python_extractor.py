@@ -410,6 +410,40 @@ class PythonExtractor(BaseExtractor):
             prev = prev.prev_named_sibling
         return decorators
 
+    def _is_overload_decorator(self, node, source_bytes: bytes) -> bool:
+        """
+        Return True if this function/decorated_definition node has an @overload decorator.
+        Handles both bare `@overload` and `@typing.overload`.
+        """
+        decorators = self._get_decorators(node, source_bytes)
+        for dec in decorators:
+            # Decorator text includes the leading '@', e.g. "@overload" or "@typing.overload"
+            name = dec.lstrip("@").strip()
+            if name in ("overload", "typing.overload"):
+                return True
+        return False
+
+    def _collect_overloaded_names_from_body(self, body_node, source_bytes: bytes) -> set[str]:
+        """
+        Scan a class body and return the set of method names that have at least one
+        @overload-decorated sibling definition (i.e., are overloaded).
+        This is used to mark the concrete implementation as isOverloaded=True.
+        """
+        overloaded: set[str] = set()
+        for child in body_node.children:
+            # @overload stubs appear as decorated_definition nodes
+            if child.type == "decorated_definition":
+                func_def = None
+                for sub in child.children:
+                    if sub.type == "function_definition":
+                        func_def = sub
+                        break
+                if func_def and self._is_overload_decorator(func_def, source_bytes):
+                    name_node = func_def.child_by_field_name("name")
+                    if name_node:
+                        overloaded.add(self._get_node_text(name_node, source_bytes))
+        return overloaded
+
     def _is_dataclass_or_protocol(self, node, source_bytes: bytes) -> bool:
         """Check if a class uses @dataclass decorator or inherits from Protocol/TypedDict/Enum."""
         # Check decorators
@@ -624,10 +658,18 @@ class PythonExtractor(BaseExtractor):
     def _extract_class_methods(
         self, class_node, class_name: str, file_path: str, source_bytes: bytes
     ) -> Iterator[CodeEntityDict]:
-        """Extract public methods from a class body."""
+        """Extract public methods from a class body.
+
+        Overload handling: Python uses @overload decorator stubs before the real
+        implementation. Only the concrete implementation (no @overload decorator) is
+        extracted; it receives isOverloaded=True when overload stubs exist for that name.
+        """
         body = class_node.child_by_field_name("body")
         if not body:
             return
+
+        # Pre-scan: collect method names that have @overload stubs in this class body
+        overloaded_names = self._collect_overloaded_names_from_body(body, source_bytes)
 
         for child in body.children:
             if child.type == "decorated_definition":
@@ -639,6 +681,11 @@ class PythonExtractor(BaseExtractor):
                         break
                 if not func_def:
                     continue
+
+                # Skip @overload-decorated stubs — only the implementation is extracted
+                if self._is_overload_decorator(func_def, source_bytes):
+                    continue
+
                 child = func_def
 
             if child.type != "function_definition":
@@ -667,6 +714,8 @@ class PythonExtractor(BaseExtractor):
                 "parentName": class_name,
                 "isExported": True,
                 "isSupportingType": False,
+                # Mark as overloaded if @overload stubs exist for this method name
+                "isOverloaded": method_name in overloaded_names,
                 "parameters": self._extract_parameters(child, source_bytes),
                 "inheritanceChain": [],
                 "associatedType": self._extract_return_type(child, source_bytes),
@@ -676,6 +725,9 @@ class PythonExtractor(BaseExtractor):
         """
         Parse a Python file and yield public code entities and alias records.
         Detects import-as aliases (from X import Y as Z) and variable aliases (Z = Y).
+
+        Overload handling: @overload-decorated stubs are skipped entirely. The concrete
+        implementation following the stubs is extracted and tagged isOverloaded=True.
         """
         tree = self._parser.parse(source_bytes)
         root = tree.root_node
@@ -687,10 +739,14 @@ class PythonExtractor(BaseExtractor):
         alias_records: list[dict] = []
 
         # ============================================================
-        # PRE-SCAN: Collect __all__ exports and alias patterns
+        # PRE-SCAN: Collect __all__ exports, alias patterns, and
+        #           top-level @overload stub names
         # ============================================================
 
         all_exports: set[str] | None = None
+        # Top-level function names that have @overload stubs (real impl is overloaded)
+        top_level_overloaded: set[str] = set()
+
         for child in root.children:
             if child.type == "expression_statement":
                 for sub in child.children:
@@ -707,6 +763,18 @@ class PythonExtractor(BaseExtractor):
                                     name = name.strip().strip("'\"")
                                     if name:
                                         all_exports.add(name)
+
+            # Detect top-level @overload-decorated function stubs
+            elif child.type == "decorated_definition":
+                func_def = None
+                for sub in child.children:
+                    if sub.type == "function_definition":
+                        func_def = sub
+                        break
+                if func_def and self._is_overload_decorator(func_def, source_bytes):
+                    name_node = func_def.child_by_field_name("name")
+                    if name_node:
+                        top_level_overloaded.add(self._get_node_text(name_node, source_bytes))
 
             # --- from X import Y as Z ---
             elif child.type == "import_from_statement":
@@ -758,10 +826,16 @@ class PythonExtractor(BaseExtractor):
             # Handle decorated definitions (unwrap decorator to get the actual def/class)
             actual_node = child
             if child.type == "decorated_definition":
+                func_def = None
                 for sub in child.children:
                     if sub.type in ("function_definition", "class_definition"):
-                        actual_node = sub
+                        func_def = sub
                         break
+                if func_def:
+                    # Skip @overload stubs — only the concrete implementation is extracted
+                    if func_def.type == "function_definition" and self._is_overload_decorator(func_def, source_bytes):
+                        continue
+                    actual_node = func_def
 
             if actual_node.type == "function_definition":
                 name_node = actual_node.child_by_field_name("name")
@@ -769,15 +843,19 @@ class PythonExtractor(BaseExtractor):
                     continue
                 name = self._get_node_text(name_node, source_bytes)
 
-                # Check if this function should be treated as exported
+                # Only skip names with a leading underscore (true private/internal).
+                # __all__ is intentionally NOT used as a hard filter — it only affects
+                # star imports; functions not in __all__ are still directly importable.
                 if not self._is_public_name(name):
-                    continue
-                if all_exports is not None and name not in all_exports:
                     continue
 
                 # Skip @internal/@private
                 if self._has_internal_docstring(actual_node, source_bytes):
                     continue
+
+                # isExported=True if no __all__ defined (whole module is public) or
+                # if name is explicitly listed in __all__.
+                is_exported = all_exports is None or name in all_exports
 
                 yield {
                     "name": name,
@@ -787,8 +865,10 @@ class PythonExtractor(BaseExtractor):
                     "lineEnd": actual_node.end_point[0] + 1,
                     "signature": self._extract_function_signature(actual_node, source_bytes),
                     "parentName": None,
-                    "isExported": True,
+                    "isExported": is_exported,
                     "isSupportingType": False,
+                    # Mark as overloaded if @overload stubs exist for this top-level function
+                    "isOverloaded": name in top_level_overloaded,
                     "parameters": self._extract_parameters(actual_node, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
@@ -801,9 +881,9 @@ class PythonExtractor(BaseExtractor):
                     continue
                 name = self._get_node_text(name_node, source_bytes)
 
+                # Only skip names with a leading underscore (true private/internal).
+                # __all__ is intentionally NOT used as a hard filter here either.
                 if not self._is_public_name(name):
-                    continue
-                if all_exports is not None and name not in all_exports:
                     continue
 
                 if self._has_internal_docstring(actual_node, source_bytes):
@@ -815,6 +895,9 @@ class PythonExtractor(BaseExtractor):
                 # Extract class inheritance chain
                 heritage = self._extract_class_heritage(actual_node, source_bytes)
 
+                # isExported=True if no __all__ defined or name is explicitly listed
+                is_exported = all_exports is None or name in all_exports
+
                 yield {
                     "name": name,
                     "type": "type" if is_supporting else "class",
@@ -823,7 +906,7 @@ class PythonExtractor(BaseExtractor):
                     "lineEnd": actual_node.end_point[0] + 1,
                     "signature": name,
                     "parentName": None,
-                    "isExported": True,
+                    "isExported": is_exported,
                     "isSupportingType": is_supporting,
                     "parameters": [],
                     "inheritanceChain": heritage,

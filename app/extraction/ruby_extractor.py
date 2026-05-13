@@ -366,6 +366,7 @@ class RubyExtractor(BaseExtractor):
                     "parentName": parent_name,
                     "isExported": True,
                     "isSupportingType": False,
+                    "isOverloaded": False,  # Ruby does not support overloading
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
@@ -399,6 +400,7 @@ class RubyExtractor(BaseExtractor):
                     "parentName": parent_name,
                     "isExported": True,
                     "isSupportingType": False,
+                    "isOverloaded": False,  # Ruby does not support overloading
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
@@ -517,6 +519,7 @@ class RubyExtractor(BaseExtractor):
                     "parentName": None,
                     "isExported": True,
                     "isSupportingType": False,
+                    "isOverloaded": False,  # Ruby does not support overloading
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],

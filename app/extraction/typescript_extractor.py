@@ -463,7 +463,13 @@ class TypeScriptExtractor(BaseExtractor):
     def _extract_class_methods(
         self, class_node, class_name: str, file_path: str, source_bytes: bytes
     ) -> Iterator[CodeEntityDict]:
-        """Extract public methods from a class body."""
+        """Extract public methods from a class body.
+
+        Overload handling: TypeScript method overloads appear as method_definition nodes
+        without a statement_block body (stubs end with ';'). Only the concrete implementation
+        (has a statement_block child) is extracted; it receives isOverloaded=True when stubs
+        exist for that method name.
+        """
         body = None
         for child in class_node.children:
             if child.type == "class_body":
@@ -472,6 +478,18 @@ class TypeScriptExtractor(BaseExtractor):
 
         if not body:
             return
+
+        # Pre-scan: collect method names that have at least one bodyless overload stub
+        overloaded_names: set[str] = set()
+        for member in body.children:
+            if member.type != "method_definition":
+                continue
+            # A bodyless method_definition has no statement_block child (it's an overload stub)
+            has_body = any(c.type == "statement_block" for c in member.children)
+            if not has_body:
+                name_node = member.child_by_field_name("name")
+                if name_node:
+                    overloaded_names.add(self._get_node_text(name_node, source_bytes))
 
         for member in body.children:
             # Skip non-method nodes (braces, properties, field definitions)
@@ -489,6 +507,11 @@ class TypeScriptExtractor(BaseExtractor):
             # Skip computed property names (e.g., [Symbol.asyncIterator], [Symbol.iterator])
             # These are runtime protocol implementations, not user-facing API methods
             if method_name.startswith("["):
+                continue
+
+            # Skip overload stubs (bodyless method_definition — no statement_block)
+            has_body = any(c.type == "statement_block" for c in member.children)
+            if not has_body:
                 continue
 
             # Skip private/protected methods (TS accessibility modifiers)
@@ -520,6 +543,8 @@ class TypeScriptExtractor(BaseExtractor):
                 "parentName": class_name,
                 "isExported": True,  # Parent class is exported
                 "isSupportingType": False,
+                # Mark as overloaded if any bodyless stub exists for this method name
+                "isOverloaded": method_name in overloaded_names,
                 "parameters": self._extract_parameters(member, source_bytes),
                 "inheritanceChain": [],
                 "associatedType": self._extract_return_type(member, source_bytes),
@@ -733,15 +758,19 @@ class TypeScriptExtractor(BaseExtractor):
         """
         Parse a TS/JS file and yield exported code entities and alias records.
         Uses a 2-pass approach:
-          Pass 1: Collect all exported names, import aliases, and variable aliases
-          Pass 2: Process declarations, yield entities and alias records
+          Pass 1: Collect all exported names, import aliases, and variable aliases.
+                  Also pre-scans for top-level function overload stubs (bodyless
+                  function_declaration nodes) so the concrete implementation can be
+                  tagged isOverloaded=True.
+          Pass 2: Process declarations, yield entities and alias records.
         """
         parser, language = self._get_parser_and_language(file_path)
         tree = parser.parse(source_bytes)
         root = tree.root_node
 
         # ============================================================
-        # PASS 1: Collect exports, imports, and variable aliases
+        # PASS 1: Collect exports, imports, variable aliases, and
+        #         top-level function overload stub names
         # ============================================================
 
         # Maps internal_name -> list of exported alias names
@@ -750,6 +779,8 @@ class TypeScriptExtractor(BaseExtractor):
         inline_export_ids: set[int] = set()
         # Alias records to yield at the end
         alias_records: list[dict] = []
+        # Top-level function names that have at least one bodyless overload stub
+        top_level_overloaded: set[str] = set()
 
         for child in root.children:
 
@@ -779,8 +810,15 @@ class TypeScriptExtractor(BaseExtractor):
             elif child.type == "export_statement":
                 decl = child.child_by_field_name("declaration")
                 if decl:
-                    # Inline export (e.g. `export class Foo`)
+                    # Inline export (e.g. `export class Foo` or `export function foo(...)`)
                     inline_export_ids.add(child.id)
+                    # Detect `export function foo(a: T): void;` overload stubs (no body)
+                    if decl.type == "function_declaration":
+                        has_body = any(c.type == "statement_block" for c in decl.children)
+                        if not has_body:
+                            name_node = decl.child_by_field_name("name")
+                            if name_node:
+                                top_level_overloaded.add(self._get_node_text(name_node, source_bytes))
                     continue
 
                 # `export default Foo`
@@ -873,6 +911,16 @@ class TypeScriptExtractor(BaseExtractor):
                             "filePath": file_path,
                         })
 
+            # --- Detect top-level function overload stubs ---
+            # A non-exported function_declaration without a statement_block body is an overload stub.
+            # Exported stubs are handled inside the export_statement branch above.
+            elif child.type == "function_declaration":
+                has_body = any(c.type == "statement_block" for c in child.children)
+                if not has_body:
+                    name_node = child.child_by_field_name("name")
+                    if name_node:
+                        top_level_overloaded.add(self._get_node_text(name_node, source_bytes))
+
         # ============================================================
         # PASS 2: Process declarations (inline exports + detached exports)
         # ============================================================
@@ -892,6 +940,11 @@ class TypeScriptExtractor(BaseExtractor):
                 if is_internal_name(name, language="typescript"):
                     return
 
+                # Skip overload stubs — bodyless function_declaration (no statement_block)
+                has_body = any(c.type == "statement_block" for c in decl.children)
+                if not has_body:
+                    return
+
                 entity = {
                     "name": name,
                     "type": "function",
@@ -902,6 +955,8 @@ class TypeScriptExtractor(BaseExtractor):
                     "parentName": None,
                     "isExported": True,
                     "isSupportingType": False,
+                    # Mark as overloaded if any bodyless stub exists for this function name
+                    "isOverloaded": name in top_level_overloaded,
                     "parameters": self._extract_parameters(decl, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],

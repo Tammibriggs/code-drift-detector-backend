@@ -355,10 +355,28 @@ class JavaExtractor(BaseExtractor):
     def _extract_class_members(
         self, class_node, class_name: str, file_path: str, source_bytes: bytes
     ) -> Iterator[CodeEntityDict]:
-        """Extract public methods from a class body."""
+        """Extract public methods from a class body.
+
+        Overload handling: Java supports method overloading where multiple methods share
+        the same name but differ in parameters. All overloaded variants have full bodies.
+        We pre-scan for duplicate method names and mark all methods with that name as
+        isOverloaded=True.
+        """
         body = class_node.child_by_field_name("body")
         if not body:
             return
+
+        # Pre-scan: count occurrences of each public method name to detect overloads
+        method_name_counts: dict[str, int] = {}
+        for member in body.children:
+            if member.type != "method_declaration":
+                continue
+            if self._is_private_or_protected(member, source_bytes):
+                continue
+            name_node = member.child_by_field_name("name")
+            if name_node:
+                name = self._get_node_text(name_node, source_bytes)
+                method_name_counts[name] = method_name_counts.get(name, 0) + 1
 
         for member in body.children:
 
@@ -390,6 +408,8 @@ class JavaExtractor(BaseExtractor):
                     "parentName": class_name,
                     "isExported": True,
                     "isSupportingType": False,
+                    # Mark as overloaded if multiple methods share this name in the class
+                    "isOverloaded": method_name_counts.get(method_name, 0) > 1,
                     "parameters": self._extract_parameters(member, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],

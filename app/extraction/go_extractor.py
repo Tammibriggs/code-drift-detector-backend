@@ -337,6 +337,7 @@ class GoExtractor(BaseExtractor):
                     "parentName": None,
                     "isExported": True,
                     "isSupportingType": False,
+                    "isOverloaded": False,  # Go does not support overloading
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
@@ -365,6 +366,7 @@ class GoExtractor(BaseExtractor):
                     "parentName": receiver_type,
                     "isExported": True,
                     "isSupportingType": False,
+                    "isOverloaded": False,  # Go does not support overloading
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
