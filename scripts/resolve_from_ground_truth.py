@@ -40,7 +40,8 @@ def resolve_refs(extracted_path, ground_truth_path, output_path):
         # Extract base terms for rawText and parent
         entry['rawText'] = normalize_term(entry.get('rawText'))
         entry['parent'] = normalize_term(entry.get('parent'))
-        
+        entry['firstSegment'] = normalize_term(entry.get('firstSegment'))
+
         tags = entry.get('codeBlockTags') or []
         if isinstance(tags, list):
             tags = tuple(sorted(tags))
@@ -67,7 +68,8 @@ def resolve_refs(extracted_path, ground_truth_path, output_path):
     for ref in extracted_refs:
         ref['rawText'] = normalize_term(ref.get('rawText'))
         ref['parent'] = normalize_term(ref.get('parent'))
-        
+        ref['firstSegment'] = normalize_term(ref.get('firstSegment'))
+
         # Ensure resolutions field exists
         if 'resolutions' not in ref:
             ref['resolutions'] = []

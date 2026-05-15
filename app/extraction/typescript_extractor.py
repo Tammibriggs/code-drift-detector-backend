@@ -812,6 +812,23 @@ class TypeScriptExtractor(BaseExtractor):
                 if decl:
                     # Inline export (e.g. `export class Foo` or `export function foo(...)`)
                     inline_export_ids.add(child.id)
+                    # Also register the declared name(s) in exported_names so that
+                    # post-declaration property assignments like `Annotation.Root = fn`
+                    # are correctly recognised in Pass 2.
+                    if decl.type == "lexical_declaration":
+                        # `export const X = ...` / `export let X = ...`
+                        for var_decl in decl.children:
+                            if var_decl.type == "variable_declarator":
+                                n = var_decl.child_by_field_name("name")
+                                if n:
+                                    nm = self._get_node_text(n, source_bytes)
+                                    exported_names.setdefault(nm, []).append(nm)
+                    else:
+                        # `export function foo`, `export class Foo`, `export interface Foo`, etc.
+                        n = decl.child_by_field_name("name")
+                        if n:
+                            nm = self._get_node_text(n, source_bytes)
+                            exported_names.setdefault(nm, []).append(nm)
                     # Detect `export function foo(a: T): void;` overload stubs (no body)
                     if decl.type == "function_declaration":
                         has_body = any(c.type == "statement_block" for c in decl.children)
@@ -854,6 +871,7 @@ class TypeScriptExtractor(BaseExtractor):
                                         })
 
             # --- CommonJS: module.exports.Y = X  /  exports.Y = X  /  module.exports = X ---
+            # Also handles: ExportedName.Property = <fn>  (post-declaration property assignment)
             elif child.type == "expression_statement":
                 for sub in child.children:
                     if sub.type != "assignment_expression":
@@ -862,32 +880,32 @@ class TypeScriptExtractor(BaseExtractor):
                     right = sub.child_by_field_name("right")
                     if not left or not right or left.type != "member_expression":
                         continue
-                    if right.type not in ("identifier", "type_identifier"):
-                        continue
 
                     left_text = self._get_node_text(left, source_bytes)
-                    right_name = self._get_node_text(right, source_bytes)
 
-                    if left_text == "module.exports":
-                        # module.exports = X → mark X as exported
-                        if right_name not in exported_names:
-                            exported_names[right_name] = []
-                        exported_names[right_name].append(right_name)
-                    elif left_text.startswith("module.exports.") or left_text.startswith("exports."):
-                        # module.exports.Y = X  or  exports.Y = X
-                        prop = left.child_by_field_name("property")
-                        if prop:
-                            alias_name = self._get_node_text(prop, source_bytes)
+                    if right.type in ("identifier", "type_identifier"):
+                        right_name = self._get_node_text(right, source_bytes)
+
+                        if left_text == "module.exports":
+                            # module.exports = X → mark X as exported
                             if right_name not in exported_names:
                                 exported_names[right_name] = []
-                            exported_names[right_name].append(alias_name)
-                            if alias_name != right_name:
-                                alias_records.append({
-                                    "type": "alias",
-                                    "name": alias_name,
-                                    "originalName": right_name,
-                                    "filePath": file_path,
-                                })
+                            exported_names[right_name].append(right_name)
+                        elif left_text.startswith("module.exports.") or left_text.startswith("exports."):
+                            # module.exports.Y = X  or  exports.Y = X
+                            prop = left.child_by_field_name("property")
+                            if prop:
+                                alias_name = self._get_node_text(prop, source_bytes)
+                                if right_name not in exported_names:
+                                    exported_names[right_name] = []
+                                exported_names[right_name].append(alias_name)
+                                if alias_name != right_name:
+                                    alias_records.append({
+                                        "type": "alias",
+                                        "name": alias_name,
+                                        "originalName": right_name,
+                                        "filePath": file_path,
+                                    })
 
             # --- const Y = X (variable alias, bare identifier RHS) ---
             elif child.type == "lexical_declaration":
@@ -978,12 +996,33 @@ class TypeScriptExtractor(BaseExtractor):
                     if is_internal_name(name, language="typescript"):
                         continue
 
+                    # Unwrap `as_expression` (e.g. `fn as Type`) and
+                    # `parenthesized_expression` (e.g. `(fn)`) to reach the
+                    # underlying function node before the type-check.
+                    fn_node = value_node
+                    while fn_node and fn_node.type in (
+                        "as_expression", "parenthesized_expression"
+                    ):
+                        # as_expression: first named child is the inner expression
+                        # parenthesized_expression: first non-paren child
+                        inner = None
+                        for c in fn_node.children:
+                            if c.type not in ("(", ")", "as", "type_identifier",
+                                              "generic_type", "intersection_type",
+                                              "union_type", "predefined_type",
+                                              "type_query"):
+                                inner = c
+                                break
+                        if inner is None or inner == fn_node:
+                            break
+                        fn_node = inner
+
                     # Only extract arrow functions / function expressions
-                    is_function = value_node and value_node.type in (
+                    is_function = fn_node and fn_node.type in (
                         "arrow_function", "function", "function_expression"
                     )
                     if is_function:
-                        sig = self._extract_signature(value_node, source_bytes, name_override=name)
+                        sig = self._extract_signature(fn_node, source_bytes, name_override=name)
                         entity = {
                             "name": name,
                             "type": "function",
@@ -994,10 +1033,10 @@ class TypeScriptExtractor(BaseExtractor):
                             "parentName": None,
                             "isExported": True,
                             "isSupportingType": False,
-                            "parameters": self._extract_parameters(value_node, source_bytes),
+                            "parameters": self._extract_parameters(fn_node, source_bytes),
                             "inheritanceChain": [],
                             "aliases": [],
-                            "associatedType": self._extract_return_type(value_node, source_bytes),
+                            "associatedType": self._extract_return_type(fn_node, source_bytes),
                         }
                     if entity:
                         yield entity
@@ -1182,6 +1221,71 @@ class TypeScriptExtractor(BaseExtractor):
                     elif entity.get("parentName") and entity["parentName"] in exported_names:
                         # Members (methods, accessors, properties, constants) whose parent is exported
                         yield entity
+
+            elif child.type == "expression_statement":
+                # Handle post-declaration property assignments on exported names:
+                #   ExportedName.Property = (args) => expr
+                # These are treated as methods whose parentName is the exported name.
+                for sub in child.children:
+                    if sub.type != "assignment_expression":
+                        continue
+                    left = sub.child_by_field_name("left")
+                    right = sub.child_by_field_name("right")
+                    if not left or not right or left.type != "member_expression":
+                        continue
+
+                    obj_node = left.child_by_field_name("object")
+                    prop_node = left.child_by_field_name("property")
+                    if not obj_node or not prop_node:
+                        continue
+
+                    parent_name = self._get_node_text(obj_node, source_bytes)
+                    # Only handle if the object is a known exported name.
+                    # exported_names now includes inline exports (populated in Pass 1).
+                    if parent_name not in exported_names:
+                        continue
+
+                    prop_name = self._get_node_text(prop_node, source_bytes)
+                    if is_internal_name(prop_name, language="typescript"):
+                        continue
+
+                    # Unwrap as_expression / parenthesized_expression on the RHS
+                    fn_node = right
+                    while fn_node and fn_node.type in (
+                        "as_expression", "parenthesized_expression"
+                    ):
+                        inner = None
+                        for c in fn_node.children:
+                            if c.type not in ("(", ")", "as", "type_identifier",
+                                              "generic_type", "intersection_type",
+                                              "union_type", "predefined_type",
+                                              "type_query"):
+                                inner = c
+                                break
+                        if inner is None or inner == fn_node:
+                            break
+                        fn_node = inner
+
+                    if fn_node and fn_node.type in (
+                        "arrow_function", "function", "function_expression"
+                    ):
+                        yield {
+                            "name": prop_name,
+                            "type": "method",
+                            "filePath": file_path,
+                            "lineStart": child.start_point[0] + 1,
+                            "lineEnd": child.end_point[0] + 1,
+                            "signature": self._extract_signature(
+                                fn_node, source_bytes, name_override=prop_name
+                            ),
+                            "parentName": parent_name,
+                            "isExported": True,
+                            "isSupportingType": False,
+                            "parameters": self._extract_parameters(fn_node, source_bytes),
+                            "inheritanceChain": [],
+                            "aliases": [],
+                            "associatedType": self._extract_return_type(fn_node, source_bytes),
+                        }
 
         # Yield all alias records at the end
         yield from alias_records

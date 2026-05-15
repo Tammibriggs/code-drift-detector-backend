@@ -964,8 +964,22 @@ def _extract_code_block_with_ast(
                 continue
 
             # --- Type identifiers (including in parameter type annotations) ---
+            # Handles TypeScript-style types: type_identifier, type_annotation, generic_type<T>, class_type
+            # Skips Python-style generic_type (uses [] not <>) — those are handled by the `type` handler below.
             elif node.type in ("type_identifier", "type_annotation", "generic_type", "class_type"):
                 type_text = _node_text(node)
+                # Skip Python-style generics (Callable[[A], B]) — apply the `type` handler logic here
+                if node.type == "generic_type" and "[" in type_text and "<" not in type_text:
+                    for child in node.children:
+                        if child.type == "identifier":
+                            type_name = _node_text(child)
+                            if type_name and type_name[0].isupper() and not _is_noise_term(type_name):
+                                term_line = line_offset + child.start_point[0]
+                                ref = _emit_base(type_name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                                if ref: yield ref
+                        else:
+                            stack.append(child)
+                    continue
                 base_type = type_text.split("<")[0].strip() if "<" in type_text else type_text
                 # Strip leading ': ' from type annotations
                 if base_type.startswith(":"):
@@ -1017,7 +1031,68 @@ def _extract_code_block_with_ast(
                         _mark_subtree_visited(node, visited)
                         continue
             
-            # --- Skip class/function declarations except for their bodies AND parameter types ---
+            # --- Decorated definitions (Python: @decorator\ndef fn...) ---
+            elif node.type == "decorated_definition":
+                # Descend into all children: decorator(s) and the actual function/class
+                for child in reversed(node.children):
+                    stack.append(child)
+                continue
+
+            # --- Decorators: @wrap_model_call, @app.route("/"), etc. ---
+            elif node.type == "decorator":
+                # Find the callable or identifier inside the decorator
+                for child in node.children:
+                    if child.type in ("identifier", "call"):
+                        # emit the decorator name as a code reference
+                        deco_text = _node_text(child).split("(")[0].strip()
+                        if deco_text and not _is_noise_term(deco_text):
+                            term_line = line_offset + node.start_point[0]
+                            ref = _emit_base(deco_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                            if ref: yield ref
+                        # Also descend into call args if it's a decorator call
+                        if child.type == "call":
+                            args_node = child.child_by_field_name("arguments")
+                            if args_node:
+                                stack.append(args_node)
+                continue
+
+            # --- Python typed parameters: `request: ModelRequest` ---
+            elif node.type in ("typed_parameter", "typed_default_parameter"):
+                # Push only the type annotation child, not the parameter name identifier
+                for child in node.children:
+                    if child.type == "type":
+                        stack.append(child)
+                continue
+
+            # --- Python/generic type expressions: extract all identifier leaves ---
+            # Covers: type, generic_type, type_parameter, subscript, list/tuple (inside [[A], B])
+            elif node.type in ("type", "generic_type", "type_parameter", "subscript", "list", "tuple"):
+                # Emit all direct identifier children as type references
+                for child in node.children:
+                    if child.type == "identifier":
+                        type_name = _node_text(child)
+                        if type_name and type_name[0].isupper() and not _is_noise_term(type_name):
+                            term_line = line_offset + child.start_point[0]
+                            ref = _emit_base(type_name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                            if ref: yield ref
+                    else:
+                        # Recurse into nested types (e.g. type_parameter contains more `type` nodes)
+                        stack.append(child)
+                continue
+            # --- Class Inheritance ---
+            elif node.type in ("class_heritage", "heritage_clause", "extends_clause", "implements_clause") or (node.type == "argument_list" and node.parent and node.parent.type == "class_definition"):
+                for child in node.children:
+                    if child.type in ("identifier", "type_identifier"):
+                        name = _node_text(child)
+                        if name and name[0].isupper() and not _is_noise_term(name):
+                            term_line = line_offset + child.start_point[0]
+                            ref = _emit_base(name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                            if ref: yield ref
+                    else:
+                        stack.append(child)
+                continue
+
+            # --- Skip class/function declarations except for their bodies, parameter types and return types ---
             elif node.type in (
                 "class_declaration",
                 "interface_declaration",
@@ -1041,6 +1116,23 @@ def _extract_code_block_with_ast(
                 params_node = node.child_by_field_name("parameters")
                 if params_node:
                     stack.append(params_node)
+                # Also descend into return type annotation
+                return_type_node = node.child_by_field_name("return_type")
+                if not return_type_node:
+                    # Python stores return type as a `type` child directly on function_definition
+                    for child in node.children:
+                        if child.type == "type" and child != params_node:
+                            return_type_node = child
+                            break
+                if return_type_node:
+                    stack.append(return_type_node)
+                # Also descend into class inheritance clauses
+                if node.type in ("class_declaration", "class_definition", "interface_declaration"):
+                    for child in node.children:
+                        if child.type in ("class_heritage", "heritage_clause", "extends_clause", "implements_clause"):
+                            stack.append(child)
+                        elif child.type == "argument_list" and node.type == "class_definition":
+                            stack.append(child)
                 continue
 
             for child in reversed(node.children):
