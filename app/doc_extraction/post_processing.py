@@ -1,17 +1,18 @@
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from collections import Counter
 from app.doc_extraction.extractor import _get_framework
+
 
 def refine_context_references(doc_refs: List[Dict[str, Any]]):
     """
     Deduplicates and normalizes context references (immediate, local, global) 
-    for each doc reference based on (name, packageURI).
+    for each doc reference based on (name, packageURIs).
     
     Normalization: Strips callable arguments (e.g., "useStream({ ... })" -> "useStream").
-    Deduplication: Keeps only unique (name, packageURI) pairs across all spheres.
+    Deduplication: Keeps only unique (name, first_packageURI) pairs across all spheres.
     Hierarchy: Respects the hierarchy (Immediate > Local > Global).
     
-    If a reference has a rootParentId, the packageURI is fetched from the root reference.
+    If a reference has a rootParentId, the packageURIs are fetched from the root reference.
     """
     refs_by_id = {ref["_id"]: ref for ref in doc_refs}
     
@@ -20,7 +21,7 @@ def refine_context_references(doc_refs: List[Dict[str, Any]]):
         if not ctx:
             continue
             
-        seen_keys = set() # Set of (normalized_name, packageURI)
+        seen_keys = set() # Set of (normalized_name, first_packageURI)
         new_ctx = {
             "immediate": [],
             "local": [],
@@ -43,16 +44,18 @@ def refine_context_references(doc_refs: List[Dict[str, Any]]):
                 if not name:
                     continue
                 
-                # Determine packageURI
-                package_uri = context_ref.get("packageURI")
-                if not package_uri and context_ref.get("rootParentId"):
+                # Determine first packageURI for dedup key (use first element of list)
+                package_uris = context_ref.get("packageURIs") or []
+                if not package_uris and context_ref.get("rootParentId"):
                     root_id = context_ref.get("rootParentId")
                     root_ref = refs_by_id.get(root_id)
                     if root_ref:
-                        package_uri = root_ref.get("packageURI")
+                        package_uris = root_ref.get("packageURIs") or []
                 
-                # Deduplicate by (name, packageURI)
-                dedupe_key = (name, package_uri)
+                first_uri = package_uris[0] if package_uris else None
+                
+                # Deduplicate by (name, first_packageURI)
+                dedupe_key = (name, first_uri)
                 if dedupe_key not in seen_keys:
                     seen_keys.add(dedupe_key)
                     new_ctx[sphere_key].append(cid)
@@ -196,14 +199,183 @@ def resolve_cross_page_variables(doc_refs: List[Dict[str, Any]]) -> int:
             ref["parent"] = resolved_parent
             ref['context']['immediate'].append(resolved_parent)
 
-        # Handle packageURI inheritance rules
+        # Handle packageURIs inheritance rules
         cand_fw = _get_framework(popular_ref.get("codeBlockTags"))
         if r_source == "code_block" and not r_fw and cand_fw:
-            # Generic code block matching specific assignment -> NO packageURI
+            # Generic code block matching specific assignment -> NO packageURIs
             pass
         elif ref.get("extractionSource") == "code_block":
-            ref["packageURI"] = popular_ref.get("packageURI")
+            ref["packageURIs"] = popular_ref.get("packageURIs", [])
             
         resolved_count += 1
         
     return resolved_count
+
+
+def extract_page_languages(doc_refs: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """
+    Extracts all unique code block languages found on each page and attaches them
+    to every reference from that page.
+    
+    Returns:
+        A dictionary mapping page_id -> list of languages found on that page.
+    """
+    # Group languages by page
+    page_languages: Dict[str, set[str]] = {}
+    
+    for ref in doc_refs:
+        page_id = str(ref.get("docPageId") or ref.get("filePath") or "")
+        if not page_id:
+            continue
+            
+        if page_id not in page_languages:
+            page_languages[page_id] = set()
+            
+        lang = ref.get("codeBlockLanguage")
+        if lang:
+            page_languages[page_id].add(lang)
+            
+    # Attach the languages to the references
+    page_languages_lists: Dict[str, List[str]] = {k: list(v) for k, v in page_languages.items()}
+    
+    for ref in doc_refs:
+        page_id = str(ref.get("docPageId") or ref.get("filePath") or "")
+        if page_id and page_id in page_languages_lists:
+            ref["pageLanguages"] = page_languages_lists[page_id]
+            
+    return page_languages_lists
+
+
+
+def resolve_inline_package_uris(doc_refs: List[Dict[str, Any]]) -> int:
+    """
+    Inline Package URI Resolution Pass.
+
+    For each inline_code reference (and specific code_block refs) with no packageURIs,
+    this first searches the exact same page for any reference that shares the same base name
+    and has a non-empty packageURIs list.
+    
+    If no URIs are found on the same page, it falls back to a global cross-page search,
+    but strictly filters out matches whose language does not appear on the target page.
+
+    All unique package URIs found from the matched refs are collected and
+    assigned to the target ref.
+
+    Uses a cache keyed by (page_id, base_name, language) to avoid rescanning
+    the full doc_refs list for the same name more than once per page context.
+
+    Returns:
+        Number of inline refs that were enriched with at least one packageURI.
+    """
+    # Cache: (page_id, base_name, language) -> frozenset of packageURIs found on that page.
+    # A sentinel value of None means "already looked up, nothing found".
+    uri_cache: Dict[tuple, Optional[frozenset]] = {}
+
+    # Pre-index all refs by (page_id, base_name) for O(1) lookup instead of repeated scans.
+    # (page_id, base_name) -> list of refs that have non-empty packageURIs
+    page_name_to_uri_refs: Dict[tuple, List[Dict[str, Any]]] = {}
+    # Also index by base_name globally for cross-page fallback
+    name_to_uri_refs: Dict[str, List[Dict[str, Any]]] = {}
+    
+    for ref in doc_refs:
+        uris = ref.get("packageURIs") or []
+        if not uris:
+            continue
+        # Normalize base name (strip call args and dot-chain to get the leaf name)
+        raw = ref.get("rawText", "")
+        base = raw.split("(")[0].strip()
+        if not base:
+            continue
+            
+        # Global index
+        if base not in name_to_uri_refs:
+            name_to_uri_refs[base] = []
+        name_to_uri_refs[base].append(ref)
+        
+        # Same-page index
+        page_id = str(ref.get("docPageId") or ref.get("filePath") or "")
+        key = (page_id, base)
+        if key not in page_name_to_uri_refs:
+            page_name_to_uri_refs[key] = []
+        page_name_to_uri_refs[key].append(ref)
+
+    enriched_count = 0
+
+    for ref in doc_refs:
+        # Enrich inline_code refs AND specific code_block refs (type_like, or standalone callables)
+        source = ref.get("extractionSource")
+        kind = ref.get("probableKind")
+        first_seg = ref.get("firstSegment")
+        
+        is_inline = (source == "inline_code")
+        is_type_like_code_block = (source == "code_block" and kind == "type_like")
+        is_standalone_callable_code_block = (source == "code_block" and kind == "callable" and not first_seg)
+        
+        if not (is_inline or is_type_like_code_block or is_standalone_callable_code_block):
+            continue
+        if ref.get("packageURIs"):
+            continue
+
+        raw = ref.get("rawText", "")
+        base = raw.split("(")[0].strip()
+        if not base:
+            continue
+
+        # Check cache first
+        page_id = str(ref.get("docPageId") or ref.get("filePath") or "")
+        lang = ref.get("codeBlockLanguage")
+        page_langs = ref.get("pageLanguages") or []
+        cache_key = (page_id, base, lang)
+
+        if cache_key in uri_cache:
+            cached = uri_cache[cache_key]
+            if cached:
+                ref["packageURIs"] = list(cached)
+                enriched_count += 1
+            continue
+
+        # Look up matching refs on the exact same page
+        matching_refs = page_name_to_uri_refs.get((page_id, base), [])
+
+        # Collect all unique URIs from matching refs
+        all_uris: set[str] = set()
+        for match_ref in matching_refs:
+            # If the target ref has a language, only inherit from refs with the same language
+            if lang:
+                match_lang = match_ref.get("codeBlockLanguage")
+                if not match_lang or match_lang.lower() != lang.lower():
+                    continue
+
+            for uri in (match_ref.get("packageURIs") or []):
+                if uri:
+                    all_uris.add(uri)
+                    
+        # FALLBACK: If no URIs found on the same page, try cross-page
+        if not all_uris:
+            cross_page_refs = name_to_uri_refs.get(base, [])
+            for match_ref in cross_page_refs:
+                match_lang = match_ref.get("codeBlockLanguage")
+                
+                # If target ref has a strict language constraint, enforce it
+                if lang:
+                    if not match_lang or match_lang.lower() != lang.lower():
+                        continue
+                # If target ref has no language (e.g. inline_code) but its page has languages,
+                # restrict to matching references whose language is present on the page.
+                elif page_langs and match_lang:
+                    if match_lang.lower() not in (l.lower() for l in page_langs):
+                        continue
+
+                for uri in (match_ref.get("packageURIs") or []):
+                    if uri:
+                        all_uris.add(uri)
+
+        if all_uris:
+            frozen = frozenset(all_uris)
+            uri_cache[cache_key] = frozen
+            ref["packageURIs"] = list(frozen)
+            enriched_count += 1
+        else:
+            uri_cache[cache_key] = None
+
+    return enriched_count

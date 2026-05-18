@@ -83,13 +83,16 @@ def filter_by_context(
             # Extract base name to handle callables (e.g., "useStream('<user-id>')")
             name = raw_text.split('(')[0].strip()
             
-            ref_package_uri = context_ref.get("packageURI")
+            # packageURIs is now a list; use it directly for matching
+            ref_package_uris = context_ref.get("packageURIs") or []
 
             # Find entities in all_entities_map matching this name by entity name or alias
             for entity in all_entities_map.values():
                 entity_package = entity.get("packageURI")
-                if ref_package_uri and (not entity_package or entity_package not in ref_package_uri):
+                # If the ref has packageURIs, the entity's packageURI must be a substring of at least one of them
+                if ref_package_uris and (not entity_package or not any(entity_package in uri for uri in ref_package_uris)):
                     continue
+
 
                 if entity.get("type") in ("class", "function") and (
                     entity.get("name") == name

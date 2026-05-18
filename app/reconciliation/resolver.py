@@ -84,10 +84,18 @@ async def resolve_doc_references(
         section = ref.get("sectionHeading")
         first_segment = ref.get("firstSegment")
         code_block_language = ref.get("codeBlockLanguage")
-        package_uri = ref.get("packageURI")
+        # pageURIs is now a list; pass the whole list for filtering
+        package_uris = ref.get("packageURIs") or []
+        page_languages = ref.get("pageLanguages") or []
 
         # --- Step 1: Find candidates ---
-        candidates = finder.find_candidates(raw_text, code_block_language=code_block_language, package_uri=package_uri)
+        candidates = finder.find_candidates(
+            raw_text, 
+            code_block_language=code_block_language, 
+            package_uris=package_uris,
+            page_languages=page_languages
+        )
+
 
         if not candidates:
             results.append(_make_unresolved(raw_text, "No matching candidates found"))

@@ -109,7 +109,7 @@ DocRefDict = Dict[str, Any]
 #   firstSegment: Optional[str],
 #   surroundingText: str,
 #   codeBlockLanguage: Optional[str],
-#   packageURI: Optional[str],
+#   packageURIs: List[str],
 #   isDestructured: bool
 # }
 
@@ -288,7 +288,7 @@ def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], 
         "firstSegment": raw_text.split('.')[0] if '.' in raw_text else None,
         "surroundingText": surrounding_text,
         "codeBlockLanguage": None,
-        "packageURI": imported_names.get(base_raw),
+        "packageURIs": [uri] if (uri := imported_names.get(base_raw)) else [],
         "isDestructured": False,
     }
 
@@ -343,7 +343,7 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             "firstSegment": first_segment,
             "surroundingText": surrounding_text,
             "codeBlockLanguage": None,
-            "packageURI": imported_names.get(base_part),
+            "packageURIs": [uri] if (uri := imported_names.get(base_part)) else [],
             "isDestructured": False,
         }
         refs.append(ref)
@@ -1048,7 +1048,9 @@ def _extract_code_block_with_ast(
                         if deco_text and not _is_noise_term(deco_text):
                             term_line = line_offset + node.start_point[0]
                             ref = _emit_base(deco_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
-                            if ref: yield ref
+                            if ref:
+                                ref["probableKind"] = "callable"
+                                yield ref
                         # Also descend into call args if it's a decorator call
                         if child.type == "call":
                             args_node = child.child_by_field_name("arguments")
@@ -1466,7 +1468,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                             # Generic code block matching specific assignment -> NO packageURI
                             resolved_pkg = None
                         else:
-                            resolved_pkg = best_cand.get("packageURI")
+                            resolved_pkg = best_cand.get("packageURIs", [])
                     else:
                         resolved_parent = best_cand["_id"]
                     return True
@@ -1502,7 +1504,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                 r['context']['immediate'].append(resolved_parent)
             
             if resolved_pkg and r.get("extractionSource") == "code_block":
-                r["packageURI"] = resolved_pkg 
+                r["packageURIs"] = resolved_pkg
 
     # Find the root parent for each reference and assign it to rootParentId
     # Build a parent lookup dict for quick traversal

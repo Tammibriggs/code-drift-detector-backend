@@ -144,7 +144,7 @@ class CandidateFinder:
         # Pre-compute normalized names for fuzzy matching
         self._all_normalized = list(self._normalized_to_names.keys())
 
-    def find_candidates(self, raw_text: str, code_block_language: str | None = None, package_uri: str | None = None) -> list[Candidate]:
+    def find_candidates(self, raw_text: str, code_block_language: str | None = None, package_uris: list[str] | None = None, page_languages: list[str] | None = None) -> list[Candidate]:
         """
         Find all candidate entities for a given doc reference term.
         Returns a list of Candidate objects sorted by match quality.
@@ -159,14 +159,18 @@ class CandidateFinder:
         seen_ids: set[str] = set()
 
         def _is_language_match(entity_lang: str) -> bool:
-            if not code_block_language:
-                return True
-            return entity_lang.lower() == code_block_language.lower()
+            if code_block_language:
+                return entity_lang.lower() == code_block_language.lower()
+            if page_languages:
+                return entity_lang.lower() in (l.lower() for l in page_languages)
+            return True
 
         def _is_package_match(entity_package: str | None) -> bool:
-            if not package_uri:
+            # If no packageURIs on the ref, allow any entity
+            if not package_uris:
                 return True
-            return bool(entity_package and entity_package in package_uri)
+            # Match if the entity's packageURI is a substring of any of the ref's packageURIs
+            return bool(entity_package and any(entity_package in uri for uri in package_uris))
 
         # --- Stage 1: Exact match (by entity name, then by alias name) ---
         exact_entities = self._name_to_entities.get(base_name, [])

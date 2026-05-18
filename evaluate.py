@@ -182,7 +182,7 @@ def evaluate(results_path: str, gt_path: str, report_path: str):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Evaluate resolution accuracy")
     parser.add_argument("--results", default='resolution_results.json', help="Path to resolution_results.json")
-    parser.add_argument("--gt", default="ground_truth.json", help="Path to ground_truth.json")
+    parser.add_argument("--gt", default="langchain_ground_truth.json", help="Path to ground_truth.json")
     parser.add_argument("--output", default="evaluation_report.txt", help="Output report file")
     
     args = parser.parse_args()

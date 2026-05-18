@@ -25,6 +25,8 @@ from app.scanner.package_resolver import build_package_map, get_package_uri
 from app.constants import LANGUAGE_MAPPING
 from app.doc_extraction.post_processing import refine_context_references
 from app.doc_extraction.post_processing import resolve_cross_page_variables
+from app.doc_extraction.post_processing import resolve_inline_package_uris
+from app.doc_extraction.post_processing import extract_page_languages
 
 EXTRACTORS = [
     TypeScriptExtractor(),
@@ -205,6 +207,21 @@ async def main():
     print("\nStep 3.5: Refining context references...")
     refine_context_references(doc_refs)
     print("  Context spheres deduplicated and normalized.")
+
+    # ============================================================
+    # Step 3.6: Extract Page Languages
+    # ============================================================
+    print("\nStep 3.6: Extracting page languages...")
+    page_langs = extract_page_languages(doc_refs)
+    print(f"  Extracted languages for {len(page_langs)} pages.")
+
+    # ============================================================
+    # Step 3.7: Inline Package URI Enrichment
+    # ============================================================
+    print("\nStep 3.7: Resolving inline code package URIs...")
+    inline_enriched = resolve_inline_package_uris(doc_refs)
+    if inline_enriched > 0:
+        print(f"  Enriched {inline_enriched} inline references with packageURIs.")
 
     print(f"\nStep 4: Resolving references...")
     results = await resolve_doc_references(doc_refs, entities, languages=languages, use_llm_fallback=False)

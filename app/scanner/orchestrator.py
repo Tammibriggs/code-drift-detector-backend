@@ -30,7 +30,8 @@ from app.doc_extraction.extractor import extract_doc_references
 from app.reconciliation.resolver import resolve_doc_references
 from app.reconciliation.coverage_analyzer import analyze_coverage
 from app.reconciliation.health_score import compute_health_score
-from app.doc_extraction.post_processing import resolve_cross_page_variables
+from app.doc_extraction.post_processing import resolve_cross_page_variables, resolve_inline_package_uris, refine_context_references, extract_page_languages
+from pymongo import UpdateOne
 from app.constants import LANGUAGE_MAPPING
 
 
@@ -346,6 +347,31 @@ async def run_scan(
         # Cross-page Variable Resolution Pass
         # ============================================================
         resolve_cross_page_variables(all_doc_refs)
+
+        # ============================================================
+        # Context Refinement Pass
+        # ============================================================
+        refine_context_references(all_doc_refs)
+
+        # ============================================================
+        # Extract Page Languages and Update DB
+        # ============================================================
+        page_languages_map = extract_page_languages(all_doc_refs)
+        if page_languages_map:
+            bulk_ops = [
+                UpdateOne(
+                    {"_id": ObjectId(page_id)},
+                    {"$set": {"codeBlockLanguages": languages}}
+                )
+                for page_id, languages in page_languages_map.items()
+            ]
+            await db.docpages.bulk_write(bulk_ops)
+            print(f"[Scan] Updated {len(page_languages_map)} pages with code block languages.")
+
+        # ============================================================
+        # Inline Package URI Enrichment Pass
+        # ============================================================
+        resolve_inline_package_uris(all_doc_refs)
 
 
         # ============================================================
