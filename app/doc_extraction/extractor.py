@@ -827,8 +827,12 @@ def _extract_code_block_with_ast(
     for name, pkg_uri, start_byte in import_nodes:
         row = source_bytes[:start_byte].count(b'\n')
         term_line = line_offset + row
+        # Use the specific pkg_uri from the import tuple directly, rather than
+        # looking up imported_names[name], which would be overwritten if the same
+        # name is imported from multiple packages (e.g. useStream from react/vue/svelte/angular).
         ref = _emit_base(name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
         if ref:
+            ref["packageURIs"] = [pkg_uri]
             yield ref
 
     def _extract_identifiers_from_pattern(node) -> List[str]:
@@ -855,7 +859,48 @@ def _extract_code_block_with_ast(
     def _node_text(node) -> str:
         return source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
 
+    def _find_new_expr_in_chain(node):
+        """Recursively find a new_expression at the root of a call/member chain.
+        E.g. for `new StateGraph(State).addNode(...).compile()`, the call chain
+        nests deeply but always bottoms out at the new_expression."""
+        if node.type in ("new_expression", "object_creation_expression"):
+            return node
+        if node.type in ("call_expression", "call"):
+            func = node.child_by_field_name("function")
+            if func and func.type in ("member_expression", "attribute"):
+                obj = func.child_by_field_name("object")
+                if obj:
+                    return _find_new_expr_in_chain(obj)
+        return None
+
     def _walk_iterative(root_node):
+        def _process_new_expression(new_node):
+            constructor_node = None
+            for child in new_node.children:
+                if child.type in ("identifier", "member_expression", "scoped_identifier"):
+                    constructor_node = child
+                    break
+
+            if constructor_node:
+                class_name = _node_text(constructor_node)
+                term_line = line_offset + new_node.start_point[0]
+                ref = _emit_base(class_name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                if ref:
+                    # Find assignment left side
+                    parent_node = new_node.parent
+                    if parent_node and parent_node.type in ("variable_declarator", "assignment_expression", "assignment", "short_var_declaration", "public_field_definition"):
+                        var_node = parent_node.child_by_field_name("name") or parent_node.child_by_field_name("left")
+                        if var_node:
+                            if var_node.type in ("object_pattern", "array_pattern", "pattern_list"):
+                                varnames = _extract_identifiers_from_pattern(var_node)
+                                if varnames:
+                                    ref["variableName"] = ",".join(varnames)
+                                    ref["isDestructured"] = True
+                            else:
+                                ref["variableName"] = _node_text(var_node).strip()
+                    return ref
+            return None
+
         stack = [root_node]
         visited = set()
 
@@ -880,12 +925,74 @@ def _extract_code_block_with_ast(
 
                 if func_node:
                     func_text = _node_text(func_node)
+
+                    # Detect chained calls on a `new` expression, e.g.:
+                    #   new StateGraph(RouterState).addNode(...)
+                    # Here func_node is a member_expression whose object is a new_expression.
+                    # We must not include the raw `new Foo(...)` text in the chain — instead,
+                    # push the new_expression back onto the stack so it gets handled by the
+                    # dedicated new_expression handler, and only emit the method call (.addNode).
+                    if func_node.type in ("member_expression", "attribute"):
+                        obj_child = func_node.child_by_field_name("object")
+                        if obj_child and obj_child.type in ("new_expression", "object_creation_expression"):
+                            # One-level chain: new Foo(args).method(...)
+                            # Emit the new_expression immediately to ensure it precedes the method chain
+                            new_ref = _process_new_expression(obj_child)
+                            if new_ref:
+                                yield new_ref
+                            
+                            # Emit only the method name portion of the chain
+                            prop_child = func_node.child_by_field_name("property")
+                            if prop_child:
+                                prop_text = _node_text(prop_child)
+                                if args_node:
+                                    args_text = _node_text(args_node).replace("\n", " ").strip()
+                                    if len(args_text) > 80: args_text = args_text[:77] + "..."
+                                    clean_call = f"{prop_text}{args_text}"
+                                else:
+                                    clean_call = f"{prop_text}()"
+                                term_line = line_offset + node.start_point[0]
+                                refs = _emit_term_chain(clean_call, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                                for ref in refs:
+                                    yield ref
+                            # Mark func_node and all its children EXCEPT obj_child as visited,
+                            # so the new_expression (obj_child) can still be processed by its
+                            # own handler when the stack reaches it (though we already yielded it,
+                            # letting it hit the stack ensures any further traversal is valid).
+                            visited.add(func_node.id)
+                            for child in func_node.children:
+                                if child != obj_child:
+                                    visited.add(child.id)
+                                    _mark_subtree_visited(child, visited)
+                            if args_node:
+                                for child in args_node.children:
+                                    stack.append(child)
+                                visited.add(args_node.id)
+                            continue
+
+                        # Multi-level chain: new Foo(args)\n  .method1()\n  .method2()\n  .compile()
+                        # The new_expression is buried deep in nested call_expressions.
+                        # Detect this by recursively searching the chain root.
+                        elif obj_child and obj_child.type in ("call_expression", "call"):
+                            deep_new_expr = _find_new_expr_in_chain(obj_child)
+                            if deep_new_expr is not None:
+                                # Emit the new_expression immediately to ensure it precedes the method chain
+                                new_ref = _process_new_expression(deep_new_expr)
+                                if new_ref:
+                                    yield new_ref
+                                    
+                                # Strip "new ClassName(args)" from the start of func_text
+                                # so _emit_term_chain only sees the method chain portion
+                                new_expr_text = _node_text(deep_new_expr)
+                                if func_text.startswith(new_expr_text):
+                                    func_text = func_text[len(new_expr_text):].lstrip(".\n\r \t")
+
                     if args_node:
-                        args_text = _node_text(args_node).replace("\n", " ").strip()
-                        if len(args_text) > 80: args_text = args_text[:77] + "..."
-                        clean_call = f"{func_text}{args_text}"
+                         args_text = _node_text(args_node).replace("\n", " ").strip()
+                         if len(args_text) > 80: args_text = args_text[:77] + "..."
+                         clean_call = f"{func_text}{args_text}"
                     else:
-                        clean_call = f"{func_text}()"
+                         clean_call = f"{func_text}()"
 
                     term_line = line_offset + node.start_point[0]
                     # Use _emit_term_chain which splits the sequence automatically
@@ -997,30 +1104,9 @@ def _extract_code_block_with_ast(
 
             # --- New expressions: new ClassName(...) with variable capture ---
             elif node.type in ("new_expression", "object_creation_expression"):
-                constructor_node = None
-                for child in node.children:
-                    if child.type in ("identifier", "member_expression", "scoped_identifier"):
-                        constructor_node = child
-                        break
-
-                if constructor_node:
-                    class_name = _node_text(constructor_node)
-                    term_line = line_offset + node.start_point[0]
-                    ref = _emit_base(class_name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
-                    if ref:
-                        # Find assignment left side
-                        parent_node = node.parent
-                        if parent_node and parent_node.type in ("variable_declarator", "assignment_expression", "assignment", "short_var_declaration", "public_field_definition"):
-                            var_node = parent_node.child_by_field_name("name") or parent_node.child_by_field_name("left")
-                            if var_node:
-                                if var_node.type in ("object_pattern", "array_pattern", "pattern_list"):
-                                    varnames = _extract_identifiers_from_pattern(var_node)
-                                    if varnames:
-                                        ref["variableName"] = ",".join(varnames)
-                                        ref["isDestructured"] = True
-                                else:
-                                    ref["variableName"] = _node_text(var_node).strip()
-                        yield ref
+                ref = _process_new_expression(node)
+                if ref:
+                    yield ref
 
             # --- Skip script tags (already handled by regex extraction) ---
             elif node.type == "jsx_element":
@@ -1333,6 +1419,11 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
 
         lang_canonical = FRAMEWORK_MAPPING.get(lang, lang) if lang else ""
         display_lang = LANGUAGE_MAPPING.get(lang_canonical, lang_canonical) if lang_canonical else None
+        
+        # Coerce both typescript and javascript display languages to 'typescript'
+        # to ensure consistency during variable resolution and context comparisons.
+        if display_lang in ("typescript", "javascript"):
+            display_lang = "typescript"
 
         extractor = _extract_code_block_with_ast if lang_canonical in AST_SUPPORTED_LANGUAGES else _extract_code_block_with_regex
         for ref in extractor(code_body, lang_canonical, block_line + 1, section_heading, surrounding, code_block_tags=tokens):

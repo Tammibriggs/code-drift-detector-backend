@@ -3,6 +3,13 @@ import argparse
 from pathlib import Path
 from typing import List, Dict, Any
 from collections import defaultdict
+import sys
+from pathlib import Path
+
+# Add project root to sys.path to allow running from scripts/ directory
+project_root = str(Path(__file__).resolve().parent.parent)
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
 
 def normalize_path(path: str) -> str:
     """Normalize file path for comparison."""
