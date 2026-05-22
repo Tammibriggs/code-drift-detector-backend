@@ -408,16 +408,25 @@ class RubyExtractor(BaseExtractor):
                 }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
-        """Parse a Ruby file and yield all public code entities."""
+        """Parse a Ruby file and yield all public code entities and alias records."""
         tree = self._parser.parse(source_bytes)
         root = tree.root_node
 
-        yield from self._extract_from_body(root, file_path, source_bytes, parent_name=None)
+        # Alias records collected during extraction (e.g. constant re-exports)
+        alias_records: list[dict] = []
+
+        yield from self._extract_from_body(root, file_path, source_bytes, parent_name=None, alias_records=alias_records)
+
+        # Yield alias records (e.g. constant re-export records) after all entities
+        yield from alias_records
 
     def _extract_from_body(
-        self, node, file_path: str, source_bytes: bytes, parent_name: str | None
+        self, node, file_path: str, source_bytes: bytes, parent_name: str | None,
+        alias_records: list | None = None
     ) -> Iterator[CodeEntityDict]:
         """Recursively extract entities from a node's children."""
+        if alias_records is None:
+            alias_records = []
 
         for child in node.children:
 
@@ -461,8 +470,8 @@ class RubyExtractor(BaseExtractor):
                     # Extract remaining fields as properties
                     for field in self._extract_class_fields(body, fq_name, file_path, source_bytes, skip_names=accessor_names):
                         yield field
-                    # Recurse for nested classes/modules
-                    yield from self._extract_from_body(body, file_path, source_bytes, fq_name)
+                    # Recurse for nested classes/modules, passing alias_records through
+                    yield from self._extract_from_body(body, file_path, source_bytes, fq_name, alias_records=alias_records)
 
             elif child.type == "module":
                 name_node = child.child_by_field_name("name")
@@ -488,11 +497,49 @@ class RubyExtractor(BaseExtractor):
                     "associatedType": mod_name,
                 }
 
-                # Extract methods and recurse
+                # Extract methods and recurse, passing alias_records through
                 body = child.child_by_field_name("body")
                 if body:
                     yield from self._extract_methods(body, fq_name, file_path, source_bytes)
-                    yield from self._extract_from_body(body, file_path, source_bytes, fq_name)
+                    yield from self._extract_from_body(body, file_path, source_bytes, fq_name, alias_records=alias_records)
+
+            # --- Constant assignment re-export: User = Internal::User ---
+            # Ruby re-exports by assigning a constant from another module to a new constant name.
+            # This is the primary Ruby re-export pattern, e.g.:
+            #   module SDK
+            #     User   = Internal::User    # SDK::User == Internal::User
+            #     Client = Auth::Client
+            #   end
+            elif child.type == "assignment":
+                left = child.child_by_field_name("left")
+                right = child.child_by_field_name("right")
+                if left and right:
+                    # LHS must be a constant (uppercase first letter) — Ruby's export rule
+                    if left.type == "constant":
+                        const_name = self._get_node_text(left, source_bytes)
+                        # Only emit for exported (uppercase) constant names
+                        if const_name and const_name[0].isupper():
+                            # RHS must be a scope_resolution (e.g. Internal::User) or constant
+                            if right.type in ("scope_resolution", "constant"):
+                                rhs_text = self._get_node_text(right, source_bytes)
+                                # Extract original name (rightmost segment after ::)
+                                if "::" in rhs_text:
+                                    parts = rhs_text.split("::")
+                                    original_name = parts[-1]
+                                    # sourceModule is everything before the last segment
+                                    source_module = "::".join(parts[:-1])
+                                else:
+                                    original_name = rhs_text
+                                    source_module = None
+                                alias_rec: dict = {
+                                    "type": "alias",
+                                    "name": const_name,
+                                    "originalName": original_name,
+                                    "filePath": file_path,
+                                }
+                                if source_module:
+                                    alias_rec["sourceModule"] = source_module
+                                alias_records.append(alias_rec)
 
             # Note: constant extraction removed (no longer using "constant" type)
 

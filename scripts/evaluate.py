@@ -41,7 +41,7 @@ def compare_refs(ref1: Dict[str, Any], ref2: Dict[str, Any]) -> bool:
     
     return (path1.endswith(path2) or path2.endswith(path1)) and line1 == line2 and t1 == t2
 
-def evaluate(results_path: str, gt_path: str, report_path: str):
+def evaluate(results_path: str, gt_path: str, report_path: str, execution_time: float | str | None = None):
     with open(results_path) as f:
         results = json.load(f)
     
@@ -166,7 +166,16 @@ def evaluate(results_path: str, gt_path: str, report_path: str):
     f1 = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
 
     with open(report_path, "w") as f:
-        f.write("=== Evaluation Report ===\n\n")
+        f.write("=== FluentDocs Evaluation Report ===\n\n")
+        time_str = ""
+        if execution_time is not None:
+            if isinstance(execution_time, (int, float)):
+                time_str = f"{execution_time:.2f} seconds"
+            else:
+                time_str = str(execution_time)
+                if time_str and not time_str.endswith("seconds") and not time_str.endswith("minutes") and time_str.replace(".", "", 1).isdigit():
+                    time_str = f"{float(time_str):.2f} seconds"
+        f.write(f"Link Recovery Time: {time_str}\n\n")
         f.write(f"Precision: {precision:.2%}\n")
         f.write(f"Recall:    {recall:.2%}\n")
         f.write(f"F1 Score:  {f1:.2%}\n\n")
@@ -181,6 +190,11 @@ def evaluate(results_path: str, gt_path: str, report_path: str):
                 f.write(detail + "\n")
 
     print(f"\nEvaluation Complete:")
+    if execution_time is not None:
+        if isinstance(execution_time, (int, float)):
+            print(f"Link Recovery Time: {execution_time:.2f} seconds")
+        else:
+            print(f"Link Recovery Time: {execution_time}")
     print(f"Precision: {precision:.2%}")
     print(f"Recall:    {recall:.2%}")
     print(f"F1 Score:  {f1:.2%}")
@@ -191,6 +205,7 @@ if __name__ == "__main__":
     parser.add_argument("--results", default='resolution_results.json', help="Path to resolution_results.json")
     parser.add_argument("--gt", default="langchain_ground_truth.json", help="Path to ground_truth.json")
     parser.add_argument("--output", default="evaluation_report.txt", help="Output report file")
+    parser.add_argument("--time", help="Link recovery execution time to display in the report")
     
     args = parser.parse_args()
-    evaluate(args.results, args.gt, args.output)
+    evaluate(args.results, args.gt, args.output, execution_time=args.time)

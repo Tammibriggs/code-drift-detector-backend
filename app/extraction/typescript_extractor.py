@@ -781,11 +781,22 @@ class TypeScriptExtractor(BaseExtractor):
         alias_records: list[dict] = []
         # Top-level function names that have at least one bodyless overload stub
         top_level_overloaded: set[str] = set()
+        # Maps local imported name -> source module string (for import-then-export detection)
+        # e.g. import { AIMessage } from "@langchain/core" -> import_sources["AIMessage"] = "@langchain/core"
+        import_sources: dict[str, str] = {}
 
         for child in root.children:
 
-            # --- import { X as Y } from './mod' ---
+            # --- import { X as Y } from './mod' or import { X } from 'mod' ---
             if child.type == "import_statement":
+                # Find the source module string from this import statement
+                source_mod = None
+                for sibling in child.children:
+                    if sibling.type == "string":
+                        # Strip surrounding quotes from the module specifier
+                        source_mod = self._get_node_text(sibling, source_bytes).strip("'\"")
+                        break
+
                 for clause in child.children:
                     if clause.type == "import_clause":
                         for named in clause.children:
@@ -794,17 +805,28 @@ class TypeScriptExtractor(BaseExtractor):
                                     if specifier.type == "import_specifier":
                                         name_node = specifier.child_by_field_name("name")
                                         alias_node = specifier.child_by_field_name("alias")
-                                        # Only emit alias when there's an actual rename
-                                        if name_node and alias_node:
+                                        if name_node:
                                             original = self._get_node_text(name_node, source_bytes)
-                                            alias = self._get_node_text(alias_node, source_bytes)
-                                            if original != alias:
+                                            local = self._get_node_text(alias_node, source_bytes) if alias_node else original
+                                            # Track where this name was imported from (for import-then-export detection)
+                                            if source_mod:
+                                                import_sources[local] = source_mod
+                                            # Only emit alias when there's an actual rename
+                                            if alias_node and original != local:
                                                 alias_records.append({
                                                     "type": "alias",
-                                                    "name": alias,
+                                                    "name": local,
                                                     "originalName": original,
                                                     "filePath": file_path,
                                                 })
+                            elif named.type == "namespace_import":
+                                # import * as ns from 'mod' -> import_sources["ns"] = mod
+                                for ns_child in named.children:
+                                    if ns_child.type == "identifier":
+                                        ns_name = self._get_node_text(ns_child, source_bytes)
+                                        if source_mod:
+                                            import_sources[ns_name] = source_mod
+                                        break
 
             # --- export statements ---
             elif child.type == "export_statement":
@@ -848,7 +870,14 @@ class TypeScriptExtractor(BaseExtractor):
                     exported_names[internal_name].append(internal_name)
                     continue
 
-                # `export { Foo as Bar, Baz }`
+                # `export { Foo as Bar, Baz }` or `export { Foo } from "pkg"`
+                # Check for a 'from' string literal (re-export with source)
+                from_module = None
+                for grand in child.children:
+                    if grand.type == "string":
+                        from_module = self._get_node_text(grand, source_bytes).strip("'\"")
+                        break
+
                 for grand in child.children:
                     if grand.type == "export_clause":
                         for specifier in grand.children:
@@ -861,14 +890,53 @@ class TypeScriptExtractor(BaseExtractor):
                                     if internal_name not in exported_names:
                                         exported_names[internal_name] = []
                                     exported_names[internal_name].append(alias_name)
-                                    # Emit alias record if renamed
-                                    if alias_name != internal_name:
+
+                                    # Determine sourceModule for this specifier:
+                                    # 1. From 'from "pkg"' clause on the export statement
+                                    # 2. From import_sources if this was previously imported
+                                    source_mod = from_module or import_sources.get(internal_name)
+
+                                    if from_module:
+                                        # export { Foo } from "pkg" or export { Foo as Bar } from "pkg"
                                         alias_records.append({
                                             "type": "alias",
                                             "name": alias_name,
                                             "originalName": internal_name,
                                             "filePath": file_path,
+                                            "sourceModule": from_module,
                                         })
+                                    else:
+                                        # export { Foo } (no 'from') — check if Foo was imported
+                                        if internal_name in import_sources:
+                                            # Import-then-export: re-export from the original source
+                                            alias_records.append({
+                                                "type": "alias",
+                                                "name": alias_name,
+                                                "originalName": internal_name,
+                                                "filePath": file_path,
+                                                "sourceModule": import_sources[internal_name],
+                                            })
+                                        elif alias_name != internal_name:
+                                            # Plain local rename with no re-export info
+                                            alias_records.append({
+                                                "type": "alias",
+                                                "name": alias_name,
+                                                "originalName": internal_name,
+                                                "filePath": file_path,
+                                            })
+
+                # `export * from "pkg"` or `export * as ns from "pkg"` — wildcard re-export
+                # Emits a single alias record with name="*" and the source module set.
+                # Post-processing applies this to ALL entities from that source package.
+                has_export_clause = any(g.type == "export_clause" for g in child.children)
+                if not has_export_clause and from_module:
+                    alias_records.append({
+                        "type": "alias",
+                        "name": "*",
+                        "originalName": "*",
+                        "filePath": file_path,
+                        "sourceModule": from_module,
+                    })
 
             # --- CommonJS: module.exports.Y = X  /  exports.Y = X  /  module.exports = X ---
             # Also handles: ExportedName.Property = <fn>  (post-declaration property assignment)

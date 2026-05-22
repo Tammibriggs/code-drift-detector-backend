@@ -139,7 +139,7 @@ async def resolve_doc_references(
         # if llm_winner:
         #     winners = [llm_winner]
         # else:
-        has_parent = bool(ref.get("parent"))
+        has_parent = bool(ref.get("parent")) or (bool(ref.get("firstSegment")) and ref.get('probableKind') == 'unknown')
         winners = filter_strict(candidates, context_activated, has_parent=has_parent)
 
         if winners:

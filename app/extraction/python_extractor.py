@@ -746,6 +746,9 @@ class PythonExtractor(BaseExtractor):
         all_exports: set[str] | None = None
         # Top-level function names that have @overload stubs (real impl is overloaded)
         top_level_overloaded: set[str] = set()
+        # Maps local name -> source module for imports (used for reexport detection in __init__.py)
+        # e.g. `from langchain_core.messages import AIMessage` -> import_sources["AIMessage"] = "langchain_core.messages"
+        import_sources: dict[str, str] = {}
 
         for child in root.children:
             if child.type == "expression_statement":
@@ -776,15 +779,30 @@ class PythonExtractor(BaseExtractor):
                     if name_node:
                         top_level_overloaded.add(self._get_node_text(name_node, source_bytes))
 
-            # --- from X import Y as Z ---
+            # --- from X import Y [as Z] ---
             elif child.type == "import_from_statement":
+                # Extract the source module (the 'X' in 'from X import ...')
+                source_mod = None
+                source_mod_node = None
                 for sub in child.children:
+                    if sub.type in ("dotted_name", "relative_import"):
+                        source_mod_node = sub
+                        source_mod = self._get_node_text(sub, source_bytes)
+                        break
+
+                for sub in child.children:
+                    if sub == source_mod_node:
+                        continue
                     if sub.type == "aliased_import":
+                        # from X import Y as Z
                         name_node = sub.child_by_field_name("name")
                         alias_node = sub.child_by_field_name("alias")
                         if name_node and alias_node:
                             original = self._get_node_text(name_node, source_bytes)
                             alias = self._get_node_text(alias_node, source_bytes)
+                            # Track where the local alias came from
+                            if source_mod:
+                                import_sources[alias] = source_mod
                             if original != alias:
                                 alias_records.append({
                                     "type": "alias",
@@ -792,10 +810,36 @@ class PythonExtractor(BaseExtractor):
                                     "originalName": original,
                                     "filePath": file_path,
                                 })
+                    elif sub.type in ("identifier", "dotted_name"):
+                        # from X import Y (unaliased) — local name == imported name
+                        local_name = self._get_node_text(sub, source_bytes)
+                        if local_name not in ("import", "from") and source_mod:
+                            import_sources[local_name] = source_mod
 
         # ============================================================
         # MAIN SCAN: Variable aliases and entity extraction
         # ============================================================
+
+        # For __init__.py files: emit reexport alias records for publicly re-exported
+        # names that were imported from another package. Applies to:
+        #   1. Direct imports: from langchain_core import AIMessage
+        #   2. Aliased imports: from langchain_core import AIMessage as _AI -> covered by alias chain
+        #   3. Import + assign: from langchain_core import _AI; AIMessage = _AI -> handled below
+        # Only names in __all__ (if defined) or all imported names (if no __all__).
+        if is_init and import_sources:
+            for local_name, source_mod in import_sources.items():
+                # Filter by __all__ if defined
+                is_public = (all_exports is None or local_name in all_exports)
+                # Skip private-looking names (they may be re-assigned to a public name below)
+                if not is_public or local_name.startswith("_"):
+                    continue
+                alias_records.append({
+                    "type": "alias",
+                    "name": local_name,
+                    "originalName": local_name,
+                    "filePath": file_path,
+                    "sourceModule": source_mod,
+                })
 
         for child in root.children:
 
@@ -816,12 +860,19 @@ class PythonExtractor(BaseExtractor):
                         if alias_name.startswith("_") or alias_name == "__all__":
                             continue
                         if alias_name != original_name:
-                            alias_records.append({
+                            # Check if RHS was imported from another package (import-assign-export pattern)
+                            # e.g. from langchain_core import AIMessage as _AI; AIMessage = _AI
+                            source_mod = import_sources.get(original_name)
+                            rec: dict = {
                                 "type": "alias",
                                 "name": alias_name,
                                 "originalName": original_name,
                                 "filePath": file_path,
-                            })
+                            }
+                            if source_mod and is_init:
+                                # Re-exporting under a new public name from another package
+                                rec["sourceModule"] = source_mod
+                            alias_records.append(rec)
 
             # Handle decorated definitions (unwrap decorator to get the actual def/class)
             actual_node = child

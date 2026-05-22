@@ -89,9 +89,15 @@ def filter_by_context(
             # Find entities in all_entities_map matching this name by entity name or alias
             for entity in all_entities_map.values():
                 entity_package = entity.get("packageURI")
-                # If the ref has packageURIs, the entity's packageURI must be a substring of at least one of them
-                if ref_package_uris and (not entity_package or not any(entity_package in uri for uri in ref_package_uris)):
-                    continue
+                re_exported_from = entity.get("reExportedFrom", [])
+                # If the ref has packageURIs, the entity must match via its primary packageURI
+                # OR via any of its reExportedFrom entries (e.g. entity in @langchain/core
+                # re-exported by langchain will match a ref with packageURI "langchain").
+                if ref_package_uris:
+                    primary_match = entity_package and any(entity_package in uri for uri in ref_package_uris)
+                    reexport_match = any(pkg and any(pkg in uri for uri in ref_package_uris) for pkg in re_exported_from)
+                    if not primary_match and not reexport_match:
+                        continue
 
 
                 if entity.get("type") in ("class", "function") and (

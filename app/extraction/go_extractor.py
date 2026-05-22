@@ -304,16 +304,60 @@ class GoExtractor(BaseExtractor):
                         "associatedType": assoc_type,
                     }
 
+    def _collect_import_map(self, root, source_bytes: bytes) -> dict[str, str]:
+        """
+        Build a map of local package alias -> full import path from the file's import declarations.
+        Used to resolve qualified types like `core.User` to their full import path
+        `example.com/internal/core` when detecting re-export patterns.
+
+        Examples:
+            import "example.com/internal/core"           -> {"core": "example.com/internal/core"}
+            import auth "example.com/project/auth"       -> {"auth": "example.com/project/auth"}
+            import . "example.com/utils"                 -> skipped (dot imports not trackable)
+            import _ "example.com/side_effect"           -> skipped (side-effect only)
+        """
+        import_map: dict[str, str] = {}
+        for child in root.children:
+            if child.type != "import_declaration":
+                continue
+            for spec in child.children:
+                if spec.type != "import_spec":
+                    continue
+                # Extract the import path string (always present)
+                path_node = spec.child_by_field_name("path")
+                if not path_node:
+                    continue
+                import_path = self._get_node_text(path_node, source_bytes).strip('"')
+
+                # Extract optional local alias
+                name_node = spec.child_by_field_name("name")
+                if name_node:
+                    local_alias = self._get_node_text(name_node, source_bytes)
+                    # Skip dot imports (.) and blank imports (_)
+                    if local_alias in (".", "_"):
+                        continue
+                    import_map[local_alias] = import_path
+                else:
+                    # Default alias: last segment of the import path
+                    default_alias = import_path.rstrip("/").split("/")[-1]
+                    import_map[default_alias] = import_path
+        return import_map
+
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
         """
         Parse a Go file and yield exported code entities and alias records.
-        Detects type aliases (type Y = X where X is a type_identifier).
+        Detects type aliases (type Y = X) including cross-package aliases via qualified_type.
+        Also detects var/const re-exports (var F = pkg.F, const C = pkg.C).
         """
         tree = self._parser.parse(source_bytes)
         root = tree.root_node
 
         # Alias records to yield at the end
         alias_records: list[dict] = []
+
+        # Build import map for resolving package qualifiers in re-export patterns
+        # e.g. `core` -> `example.com/internal/core`
+        import_map = self._collect_import_map(root, source_bytes)
 
         for child in root.children:
 
@@ -477,7 +521,7 @@ class GoExtractor(BaseExtractor):
                                     "associatedType": self._extract_return_type(iface_child, source_bytes),
                                 }
                     else:
-                        # Type alias (e.g., type UserID string)
+                        # Type alias (e.g., `type UserID string` or `type User = pkg.User`)
                         original_type = self._get_node_text(type_node, source_bytes)
                         yield {
                             "name": name,
@@ -494,16 +538,75 @@ class GoExtractor(BaseExtractor):
                             "aliases": [],
                             "associatedType": name,
                         }
-                        # Emit alias record if RHS is a type_identifier (type Y = X)
+
                         if type_node.type == "type_identifier" and name != original_type:
+                            # Same-package type alias: type Y = X
                             alias_records.append({
                                 "type": "alias",
                                 "name": name,
                                 "originalName": original_type,
                                 "filePath": file_path,
                             })
+                        elif type_node.type == "qualified_type":
+                            # Cross-package type alias: type User = core.User
+                            # Resolve `core` to its full import path via import_map
+                            pkg_qualifier = None
+                            type_name = None
+                            for qt_child in type_node.children:
+                                if qt_child.type == "package_identifier":
+                                    pkg_qualifier = self._get_node_text(qt_child, source_bytes)
+                                elif qt_child.type == "type_identifier":
+                                    type_name = self._get_node_text(qt_child, source_bytes)
+                            if pkg_qualifier and type_name:
+                                source_module = import_map.get(pkg_qualifier)
+                                rec: dict = {
+                                    "type": "alias",
+                                    "name": name,
+                                    "originalName": type_name,
+                                    "filePath": file_path,
+                                }
+                                # Attach sourceModule only when the import path could be resolved
+                                if source_module:
+                                    rec["sourceModule"] = source_module
+                                alias_records.append(rec)
 
-            # Note: const/var declarations are no longer extracted (removed "constant" type)
+            elif child.type in ("var_declaration", "const_declaration"):
+                # Detect: var NewClient = auth.NewClient  or  const MaxRetries = internal.MaxRetries
+                # These are re-export patterns where an exported symbol from another package
+                # is exposed directly under the same (or a new) name.
+                for spec in child.children:
+                    if spec.type not in ("var_spec", "const_spec"):
+                        continue
+                    name_node = spec.child_by_field_name("name")
+                    value_node = spec.child_by_field_name("value")
+                    if not name_node or not value_node:
+                        continue
+                    var_name = self._get_node_text(name_node, source_bytes)
+                    # Only exported names (uppercase first letter)
+                    if not self._is_exported(var_name):
+                        continue
+                    # RHS must be a selector_expression: pkg.Symbol
+                    if value_node.type != "selector_expression":
+                        continue
+                    operand = value_node.child_by_field_name("operand")
+                    field = value_node.child_by_field_name("field")
+                    if not operand or not field:
+                        continue
+                    pkg_qualifier = self._get_node_text(operand, source_bytes)
+                    symbol_name = self._get_node_text(field, source_bytes)
+                    source_module = import_map.get(pkg_qualifier)
+                    rec2: dict = {
+                        "type": "alias",
+                        "name": var_name,
+                        "originalName": symbol_name,
+                        "filePath": file_path,
+                    }
+                    # Attach sourceModule only when the import path could be resolved
+                    if source_module:
+                        rec2["sourceModule"] = source_module
+                    alias_records.append(rec2)
+
+            # Note: const/var value declarations (not re-exports) are not extracted
 
         # Yield all alias records at the end
         yield from alias_records

@@ -8,7 +8,7 @@ from typing import Iterator
 import re
 
 # Defines what an extracted entity looks like before MongoDB insertion
-CodeEntityDict = dict  # { name, type, filePath, lineStart, lineEnd, signature, parentName, isExported, isSupportingType, isOverloaded, parameters, inheritanceChain, aliases, packageURI, associatedType, [language populated by orchestrator] }
+CodeEntityDict = dict  # { name, type, filePath, lineStart, lineEnd, signature, parentName, isExported, isSupportingType, isOverloaded, parameters, inheritanceChain, aliases, reExportedFrom, packageURI, associatedType, [language populated by orchestrator] }
 # type values: "function" | "method" | "class" | "interface" | "type" | "enum" | "property" | "constant" | "endpoint" | "cli_command" | "config_key" | "error_code" | "accessor"
 # "property"  — a named field/property in an interface, object type body, or class body
 # "constant"  — a named constant value in an enum (TS/Java) or Enum subclass (Python)
@@ -16,7 +16,15 @@ CodeEntityDict = dict  # { name, type, filePath, lineStart, lineEnd, signature, 
 
 # Alias record emitted by extractors for re-exports and import aliases.
 # Distinguished from entities by type == "alias".
-AliasDict = dict  # { type: "alias", name, originalName, filePath, [language populated by orchestrator] }
+# Fields:
+#   name         — the local/new name (alias or re-exported name)
+#   originalName — the entity's canonical name in the source package
+#   filePath     — the file where this alias/re-export is declared
+#   sourceModule — (optional) raw module specifier string when this record also signals a re-export
+#                  (e.g. "@langchain/core/messages", "langchain_core", "example.com/internal/core")
+#                  None/absent for purely local aliases (e.g. import { Foo as Bar } from "./utils")
+#                  When present, the post-processor will add the re-exporting package URI to entity.reExportedFrom[]
+AliasDict = dict  # { type: "alias", name, originalName, filePath, [sourceModule], [language populated by orchestrator] }
 
 
 class BaseExtractor(ABC):

@@ -165,17 +165,27 @@ class CandidateFinder:
                 return entity_lang.lower() in (l.lower() for l in page_languages)
             return True
 
-        def _is_package_match(entity_package: str | None) -> bool:
+        def _is_package_match(entity_package: str | None, re_exported_from: list[str] | None = None) -> bool:
             # If no packageURIs on the ref, allow any entity
             if not package_uris:
                 return True
-            # Match if the entity's packageURI is a substring of any of the ref's packageURIs
-            return bool(entity_package and any(entity_package in uri for uri in package_uris))
+            # Match if the entity's primary packageURI is a substring of any ref packageURI
+            if entity_package and any(entity_package in uri for uri in package_uris):
+                return True
+            # Also match if any reExportedFrom entry is a substring of any ref packageURI.
+            # This allows e.g. `from "langchain"` to match an entity defined in `@langchain/core`
+            # that was re-exported by the `langchain` package.
+            if re_exported_from:
+                if any(pkg and any(pkg in uri for uri in package_uris) for pkg in re_exported_from):
+                    return True
+            return False
 
         # --- Stage 1: Exact match (by entity name, then by alias name) ---
         exact_entities = self._name_to_entities.get(base_name, [])
         for entity in exact_entities:
-            if not _is_language_match(entity.get("language", "")) or not _is_package_match(entity.get("packageURI")):
+            if not _is_language_match(entity.get("language", "")) or not _is_package_match(
+                entity.get("packageURI"), entity.get("reExportedFrom")
+            ):
                 continue
             eid = str(entity["_id"])
             if eid not in seen_ids:
@@ -185,7 +195,9 @@ class CandidateFinder:
         # Also check alias names for exact match
         alias_entities = self._alias_to_entities.get(base_name, [])
         for entity in alias_entities:
-            if not _is_language_match(entity.get("language", "")) or not _is_package_match(entity.get("packageURI")):
+            if not _is_language_match(entity.get("language", "")) or not _is_package_match(
+                entity.get("packageURI"), entity.get("reExportedFrom")
+            ):
                 continue
             eid = str(entity["_id"])
             if eid not in seen_ids:
