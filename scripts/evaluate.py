@@ -170,7 +170,7 @@ def evaluate(results_path: str, gt_path: str, report_path: str, execution_time: 
         time_str = ""
         if execution_time is not None:
             if isinstance(execution_time, (int, float)):
-                time_str = f"{execution_time:.2f} seconds"
+                time_str = f"{execution_time / 60:.2f} minutes\n"
             else:
                 time_str = str(execution_time)
                 if time_str and not time_str.endswith("seconds") and not time_str.endswith("minutes") and time_str.replace(".", "", 1).isdigit():
@@ -192,7 +192,7 @@ def evaluate(results_path: str, gt_path: str, report_path: str, execution_time: 
     print(f"\nEvaluation Complete:")
     if execution_time is not None:
         if isinstance(execution_time, (int, float)):
-            print(f"Link Recovery Time: {execution_time:.2f} seconds")
+            print(f"Link Recovery Time: {execution_time / 60:.2f} minutes")
         else:
             print(f"Link Recovery Time: {execution_time}")
     print(f"Precision: {precision:.2%}")

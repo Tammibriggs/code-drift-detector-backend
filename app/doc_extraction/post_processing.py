@@ -1,6 +1,7 @@
 from typing import List, Dict, Any, Optional
 from collections import Counter
 from app.doc_extraction.extractor import _get_framework
+from app.doc_extraction.builtin_filter import is_builtin_reference
 
 
 def refine_context_references(doc_refs: List[Dict[str, Any]]):
@@ -20,21 +21,47 @@ def refine_context_references(doc_refs: List[Dict[str, Any]]):
         ctx = ref.get("context", {})
         if not ctx:
             continue
-            
+
+        # Rule 1: Refs that already carry their own packageURIs are root
+        # references and can be resolved directly — no context is needed.
+        if ref.get("packageURIs"):
+            ref["context"] = {"immediate": [], "local": [], "global": []}
+            continue
+
+        # Rule 2: Chain members whose root parent has packageURIs only need
+        # the immediate parent link to be resolved — discard local and global
+        # to avoid introducing unrelated context noise.
+        if ref.get("firstSegment") and ref.get("rootParentId"):
+            root_ref = refs_by_id.get(ref["rootParentId"])
+            if root_ref and root_ref.get("packageURIs"):
+                ref["context"]["local"] = []
+                ref["context"]["global"] = []
+
+                # Remove IDs with no corresponding references (removed built-in references nested in a code chain)
+                ref["context"]["immediate"] = [cid for cid in ref["context"]["immediate"] if refs_by_id.get(cid)] 
+                continue  # Immediate is already set correctly; skip dedup
+
         seen_keys = set() # Set of (normalized_name, first_packageURI)
         new_ctx = {
             "immediate": [],
             "local": [],
             "global": []
         }
-        
+
         for sphere_key in ["immediate", "local", "global"]:
             sphere_ids = ctx.get(sphere_key, [])
             for cid in sphere_ids:
                 context_ref = refs_by_id.get(cid)
                 if not context_ref:
                     continue
-                
+
+                # # Exclude built-in references from context spheres.
+                # # Built-ins are removed from the main ref list during extraction,
+                # # but can still end up in context via cross-page variable resolution
+                # # if a built-in was resolved as a parent on a different page.
+                if is_builtin_reference(context_ref):
+                    continue
+
                 raw_text = context_ref.get("rawText")
                 if not raw_text:
                     continue
@@ -46,21 +73,22 @@ def refine_context_references(doc_refs: List[Dict[str, Any]]):
                 
                 # Determine first packageURI for dedup key (use first element of list)
                 package_uris = context_ref.get("packageURIs") or []
+                
                 if not package_uris and context_ref.get("rootParentId"):
                     root_id = context_ref.get("rootParentId")
                     root_ref = refs_by_id.get(root_id)
                     if root_ref:
                         package_uris = root_ref.get("packageURIs") or []
                 
-                first_uri = package_uris[0] if package_uris else None
-                
+                # first_uri = package_uris[0] if package_uris else None
+                pkg_uris = tuple(sorted(package_uris or []))
+             
                 # Deduplicate by (name, first_packageURI)
-                dedupe_key = (name, first_uri)
+                dedupe_key = (name, pkg_uris)
                 if dedupe_key not in seen_keys:
                     seen_keys.add(dedupe_key)
                     new_ctx[sphere_key].append(cid)
        
-        
         # Update the original context with deduplicated IDs
         ref["context"] = new_ctx
 
@@ -234,7 +262,6 @@ def extract_page_languages(doc_refs: List[Dict[str, Any]]) -> Dict[str, List[str
         lang = ref.get("codeBlockLanguage")
         if lang:
             page_languages[page_id].add(lang)
-            
     # Attach the languages to the references
     page_languages_lists: Dict[str, List[str]] = {k: list(v) for k, v in page_languages.items()}
     
@@ -379,3 +406,84 @@ def resolve_inline_package_uris(doc_refs: List[Dict[str, Any]]) -> int:
             uri_cache[cache_key] = None
 
     return enriched_count
+
+
+def filter_external_package_references(doc_refs: List[Dict[str, Any]], entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Eliminates all doc references whose packageURIs or rootParent's packageURIs
+    are not among the code entities' package URIs.
+    
+    If a reference (and its root parent) does not specify any packageURIs, it is kept.
+    Otherwise, at least one of the specified packageURIs must match a packageURI
+    found in the code entities.
+    """
+    project_package_uris = set({e.get("packageURI") for e in entities if e.get("packageURI")})
+    
+    if not project_package_uris:
+        # If the project itself has no package URIs, we don't filter out references based on package URIs
+        return doc_refs
+
+    # Map refs by ID to look up root parents
+    refs_by_id = {ref["_id"]: ref for ref in doc_refs if "_id" in ref}
+    
+    def get_segments(pkg: str) -> List[str]:
+        p = pkg.lower().replace("@", "")
+        for char in ('/', '.'):
+            p = p.replace(char, ' ')
+        return [s for s in p.split() if s]
+
+    def matches_project_package(pkg_uri: str) -> bool:
+        if not pkg_uri:
+            return False
+        ref_segs = get_segments(pkg_uri)
+        if not ref_segs:
+            return False
+        for proj_pkg in project_package_uris:
+            proj_segs = get_segments(proj_pkg)
+            if not proj_segs:
+                continue
+            min_len = min(len(ref_segs), len(proj_segs))
+            if ref_segs[:min_len] == proj_segs[:min_len]:
+                return True
+        return False
+
+    keep_refs = []
+    eliminated_ids = set()
+
+    for ref in doc_refs:
+        # Get direct package URIs
+        pkg_uris = ref.get("packageURIs") or []
+        
+        # If empty, fall back to root parent's package URIs
+        if not pkg_uris and ref.get("rootParentId"):
+            root_parent = refs_by_id.get(ref["rootParentId"])
+            if root_parent:
+                pkg_uris = root_parent.get("packageURIs") or []
+        
+        # If still empty, we keep it (neutral/unconstrained)
+        if not pkg_uris:
+            keep_refs.append(ref)
+            continue
+            
+        # Check if any package URI matches
+        has_match = False
+        for uri in pkg_uris:
+            if matches_project_package(uri):
+                has_match = True
+                break
+                
+        if has_match:
+            keep_refs.append(ref)
+        else:
+            eliminated_ids.add(ref["_id"])
+
+    # Clean up eliminated IDs from context spheres of the remaining refs
+    if eliminated_ids:
+        for ref in keep_refs:
+            ctx = ref.get("context", {})
+            for key in ["immediate", "local", "global"]:
+                if key in ctx:
+                    ctx[key] = [cid for cid in ctx[key] if cid not in eliminated_ids]
+                    
+    return keep_refs
+

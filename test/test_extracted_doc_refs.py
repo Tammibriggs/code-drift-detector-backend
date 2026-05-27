@@ -2,8 +2,17 @@ import json
 import sys
 from pathlib import Path
 
+def freeze_context(context):
+    return tuple(
+        sorted(
+            (k, tuple(sorted(v)))
+            for k, v in context.items()
+        )
+    )
+
 def get_key(ref):
     """Create a comparable key from a reference, ignoring IDs and other variable fields."""
+    context_key = freeze_context(ref.get("context", {}))
     return (
         ref.get("filePath"),
         ref.get("lineStart"),
@@ -11,7 +20,8 @@ def get_key(ref):
         ref.get("probableKind"),
         tuple(sorted(ref.get("codeBlockTags") or [])),
         tuple(sorted(ref.get("packageURIs") or [])),
-        tuple(sorted(ref.get("pageLanguages") or []))
+        tuple(sorted(ref.get("pageLanguages") or [])),
+        context_key
     )
 
 def run_tests(extracted_file="extracted_doc_refs.json", test_file="test/extracted_doc_refs_test.json"):
@@ -60,6 +70,7 @@ def run_tests(extracted_file="extracted_doc_refs.json", test_file="test/extracte
         print(f"❌ Error: Found {len(missing_refs)} missing references that are in the test file but not in the extracted file.")
         print("\nMissing References:")
         for r in missing_refs:
+            r['filePath'] = f"{r.get('filePath', "")}:{r.get('lineStart', 0)}"
             print(json.dumps(r, indent=2))
         failed = True
     else:

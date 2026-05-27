@@ -28,6 +28,9 @@ from app.doc_extraction.post_processing import refine_context_references
 from app.doc_extraction.post_processing import resolve_cross_page_variables
 from app.doc_extraction.post_processing import resolve_inline_package_uris
 from app.doc_extraction.post_processing import extract_page_languages
+from app.doc_extraction.post_processing import filter_external_package_references
+from scripts.evaluate import evaluate as run_evaluation
+from app.doc_extraction.builtin_filter import filter_builtin_references
 
 EXTRACTORS = [
     TypeScriptExtractor(),
@@ -246,7 +249,7 @@ def extract_doc_refs(docs_path: Path) -> List[Dict[str, Any]]:
 async def main():
     parser = argparse.ArgumentParser(description="Consolidated Extraction and Resolution Pipeline")
     parser.add_argument("--src", default="/home/tammibriggs/Downloads/langchain-sdks", help="Path to source code directory")
-    parser.add_argument("--docs", default="/home/tammibriggs/Downloads/langchain-docs/src/oss/langchain", help="Path to documentation directory or file")
+    parser.add_argument("--docs", default="/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/test-docs/langchain", help="Path to documentation directory or file")
     parser.add_argument("--output", default="resolution_results.json", help="Output JSON file for results")
     parser.add_argument("--report", default="pipeline_report.txt", help="Output report file")
     parser.add_argument("--gt", default="langchain_ground_truth.json", help="Path to ground truth JSON file for evaluation")
@@ -296,26 +299,42 @@ async def main():
         print(f"  Resolved {resolved_count} cross-page variables.")
 
     # ============================================================
-    # Step 3.5: Context Refinement
-    # ============================================================
-    print("\nStep 3.5: Refining context references...")
-    refine_context_references(doc_refs)
-    print("  Context spheres deduplicated and normalized.")
-
-    # ============================================================
-    # Step 3.6: Extract Page Languages
+    # Step 3.5: Extract Page Languages
     # ============================================================
     print("\nStep 3.6: Extracting page languages...")
     page_langs = extract_page_languages(doc_refs)
     print(f"  Extracted languages for {len(page_langs)} pages.")
 
+    # ==================== Built-in Filter Pass ====================
+    # Remove language/framework built-ins (e.g. `computed`, `$derived`, `find`) after
+    # variable resolution and page langauge extraction to for broader filtering.
+    doc_refs = filter_builtin_references(doc_refs)
+
     # ============================================================
-    # Step 3.7: Inline Package URI Enrichment
+    # Step 3.6: Inline Package URI Enrichment
     # ============================================================
     print("\nStep 3.7: Resolving inline code package URIs...")
     inline_enriched = resolve_inline_package_uris(doc_refs)
     if inline_enriched > 0:
         print(f"  Enriched {inline_enriched} inline references with packageURIs.")
+
+    # ============================================================
+    # Step 3.8: External Package Filter
+    # ============================================================
+    print("\nStep 3.8: Filtering references by project package URIs...")
+    before_filter_count = len(doc_refs)
+    doc_refs = filter_external_package_references(doc_refs, entities)
+    after_filter_count = len(doc_refs)
+    if before_filter_count != after_filter_count:
+        print(f"  Filtered out {before_filter_count - after_filter_count} external package reference(s). Remaining: {after_filter_count}")
+
+    # ============================================================
+    # Step 3.9: Context Refinement
+    # ============================================================
+    print("\nStep 3.5: Refining context references...")
+    refine_context_references(doc_refs)
+    print("  Context spheres deduplicated and normalized.")
+
 
     print(f"\nStep 4: Resolving references...")
     results = await resolve_doc_references(doc_refs, entities, languages=languages, use_llm_fallback=False)
@@ -332,8 +351,8 @@ async def main():
             del orig_ref["context"]
         if "surroundingText" in orig_ref:
             del orig_ref["surroundingText"]
-        if "_id" in orig_ref:
-            del orig_ref["_id"]
+        # if "_id" in orig_ref:
+        #     del orig_ref["_id"]
             
         # Find the resolved entity's file path from the entities list
         entity_file_paths = []
@@ -381,14 +400,14 @@ async def main():
             ctx = c_ref["context"].copy()
             for key in ["immediate", "local", "global"]:
                 if key in ctx:
-                    ctx[key] = list(dict.fromkeys([id_to_text.get(tid, tid) for tid in ctx[key]]))
+                    ctx[key] = [id_to_text.get(tid, tid) for tid in ctx[key]]
             c_ref["context"] = ctx
             
         if "parent" in c_ref and c_ref["parent"]:
             c_ref["parent"] = id_to_text.get(c_ref["parent"], c_ref["parent"])
             
         if "surroundingText" in c_ref: del c_ref["surroundingText"]
-        if "context" in c_ref: del c_ref["context"]
+        # if "context" in c_ref: del c_ref["context"]
         # if "extractionIndex" in c_ref: del c_ref['extractionIndex']
         # if "_id" in c_ref:
         #     del c_ref["_id"]
@@ -448,7 +467,6 @@ async def main():
     # Run the evaluation script immediately after the pipeline completes
     print(f"\nRunning evaluation...")
     try:
-        from scripts.evaluate import evaluate as run_evaluation
         run_evaluation(
             results_path=args.output,
             gt_path=args.gt,

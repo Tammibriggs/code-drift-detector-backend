@@ -1,14 +1,16 @@
 """
 Reconciliation Resolver — Pipeline Orchestrator.
-Runs the 4-filter + LLM fallback pipeline on each DocReference to find its matching CodeEntity.
+Runs the reconciliation pipeline on each DocReference to find its matching CodeEntity.
 Then runs post-reconciliation drift detection on resolved links.
 
-Pipeline: Candidates → External Ref → Context → Abstract Type → [LLM Fallback] → Strict → Drift Detection
+Pipeline: Candidates → Context → [LLM Fallback] → Strict → Drift Detection
+
+Note: Built-in/stdlib reference filtering is handled earlier in the doc extraction
+step (app.doc_extraction.builtin_filter) so those terms never reach this pipeline.
 """
 
 from dataclasses import dataclass
 from app.reconciliation.candidate_finder import CandidateFinder, Candidate
-from app.reconciliation.filters.external_ref import filter_external_references
 from app.reconciliation.filters.context import filter_by_context
 from app.reconciliation.filters.llm_fallback import llm_disambiguate_async, llm_check_stdlib_async
 from app.reconciliation.filters.strict import filter_strict
@@ -41,20 +43,22 @@ async def resolve_doc_references(
     use_llm_fallback: bool = True,
 ) -> list[ResolvedLink]:
     """
-    Run the full reconciliation pipeline on a set of doc references.
+    Run the reconciliation pipeline on a set of doc references.
 
     Pipeline order:
     1. Candidate Finder (Aho-Corasick + Levenshtein)
-    2. Filter 1: External Reference (stdlib elimination)
-    3. Filter 2: Context (qualifier + section/page disambiguation)
-    5. LLM Fallback (optional — when 2+ candidates remain after filters 1-3)
-    6. Filter 4: Strict (final confidence scoring)
-    7. Drift Detection (post-reconciliation)
+    2. Filter 1: Context (qualifier + section/page disambiguation)
+    3. LLM Fallback (optional — when 2+ candidates remain after filter 1)
+    4. Filter 2: Strict (final confidence scoring)
+    5. Drift Detection (post-reconciliation)
+
+    Built-in/stdlib references are filtered out during doc extraction
+    (see app.doc_extraction.builtin_filter) before this pipeline runs.
 
     Args:
         doc_refs: list of DocRefDict objects from the doc extractor
         entities: list of CodeEntity dicts from MongoDB (for the target repo)
-        languages: set of languages present in the code repos (for scoped stdlib filtering)
+        languages: unused — kept for API compatibility during transition
         use_llm_fallback: whether to use LLM for disambiguation (default True)
 
     Returns:
@@ -65,9 +69,76 @@ async def resolve_doc_references(
 
     # Build entity lookup for hierarchy checks
     all_entities_map = {str(e["_id"]): e for e in entities}
-    
+
     # Map all doc refs by ID for context property lookups
     doc_refs_by_id = {ref.get("_id"): ref for ref in doc_refs if ref.get("_id")}
+
+    # ------------------------------------------------------------------
+    # Pre-computation: build indices used by filter_by_context so that
+    # the O(N×M) entity scan inside the filter runs only once total
+    # rather than once per (target-ref × context-sphere × context-id).
+    # ------------------------------------------------------------------
+
+    # Index: canonical entity name → list of entities with that name.
+    # Used to resolve a context ref's rawText to its matching entities in O(1).
+    name_to_entities: dict[str, list[dict]] = {}
+    for entity in entities:
+        ename = entity.get("name", "")
+        if ename:
+            name_to_entities.setdefault(ename, []).append(entity)
+
+    # Index: alias name → list of entities that carry that alias.
+    # Needed because a context ref may use the re-exported/aliased name
+    # rather than the entity's canonical name (e.g. FooBar for class Foo).
+    alias_to_entities: dict[str, list[dict]] = {}
+    for entity in entities:
+        for alias in entity.get("aliases", []):
+            if alias:
+                alias_to_entities.setdefault(alias, []).append(entity)
+
+    # Index: ancestor class name → list of descendant class names.
+    # Replaces the O(M) scan inside the descendant hierarchy check.
+    class_to_descendants: dict[str, list[str]] = {}
+    for entity in entities:
+        if entity.get("type") == "class":
+            for ancestor in entity.get("inheritanceChain", []):
+                class_to_descendants.setdefault(ancestor, []).append(entity.get("name", ""))
+
+    # Index: context ref ID → pre-filtered list of matching code entities.
+    # For each unique doc-ref ID that could appear in a context sphere we
+    # resolve it to its entities *once*, filtering by packageURIs as needed.
+    # The per-ref loop then does a trivial list-extend instead of a full scan.
+    cid_to_context_entities: dict[str, list[dict]] = {}
+    for cid, ctx_ref in doc_refs_by_id.items():
+        raw_text = ctx_ref.get("rawText", "")
+        name = raw_text.split("(")[0].strip()
+        if not name:
+            cid_to_context_entities[cid] = []
+            continue
+        ref_pkg_uris = ctx_ref.get("packageURIs") or []
+        # Match entities where the context ref name equals the canonical entity
+        # name OR appears in the entity's alias list (e.g. a re-exported class
+        # imported in the docs under a different name like FooBar for Foo).
+        # Use a dict keyed by entity _id to deduplicate across both lookups.
+        by_id: dict[str, dict] = {
+            str(e["_id"]): e for e in name_to_entities.get(name, [])
+        }
+        for e in alias_to_entities.get(name, []):
+            by_id.setdefault(str(e["_id"]), e)
+        matched = list(by_id.values())
+        if ref_pkg_uris:
+            # Filter to entities whose primary or re-exported package matches
+            # at least one of the context ref's packageURIs.
+            matched = [
+                e for e in matched
+                if (
+                    e.get("packageURI") and any(e["packageURI"] in uri for uri in ref_pkg_uris)
+                ) or any(
+                    pkg and any(pkg in uri for uri in ref_pkg_uris)
+                    for pkg in e.get("reExportedFrom", [])
+                )
+            ]
+        cid_to_context_entities[cid] = matched
 
     # ====================================================================
     # Main Reconciliation Loop
@@ -88,6 +159,10 @@ async def resolve_doc_references(
         package_uris = ref.get("packageURIs") or []
         page_languages = ref.get("pageLanguages") or []
 
+        if ref.get("isVariableResolved", False):
+            results.append(_make_unresolved(raw_text, "Its a variable resovled refrerence"))
+            continue
+
         # --- Step 1: Find candidates ---
         candidates = finder.find_candidates(
             raw_text, 
@@ -96,28 +171,16 @@ async def resolve_doc_references(
             page_languages=page_languages
         )
 
-
         if not candidates:
             results.append(_make_unresolved(raw_text, "No matching candidates found"))
             continue
 
-        # --- Step 2: Filter 1 — External Reference ---
-        filtered = filter_external_references(
-            candidates, raw_text, probable_kind, surrounding, languages, first_segment
-        )
-
-        if filtered is None:
-            # Term is a stdlib reference (caught by regex/list), skip it
-            results.append(_make_unresolved(
-                raw_text, "Filtered: stdlib/external reference"
-            ))
-            continue
-
-        candidates = filtered
-
-        # --- Step 3: Filter 2 — Context ---
+        context_activated = None
+        # --- Step 2: Filter 1 — Context ---
         candidates, context_activated = filter_by_context(
-            candidates, ref, doc_refs_by_id, all_entities_map
+            candidates, ref, doc_refs_by_id, all_entities_map,
+            cid_to_context_entities=cid_to_context_entities,
+            class_to_descendants=class_to_descendants,
         )
 
         # # --- Step 5: LLM Fallback ---

@@ -5,12 +5,13 @@ Handles inline backtick terms, fenced code blocks (with AST for typed blocks),
 and endpoint patterns.
 """
 
+from app.doc_extraction.builtin_filter import is_builtin_reference
 import re
 import uuid
 from typing import Iterator, List, Dict, Any, Optional, Tuple, Set
 from app.doc_extraction.classifier import classify_term
 from app.constants import LANGUAGE_MAPPING, AST_SUPPORTED_LANGUAGES, SUPPORTED_LANGUAGES, FRAMEWORK_MAPPING
-
+from app.doc_extraction.builtin_filter import filter_builtin_references
 
 # --- Regex patterns for extracting code-like terms from Markdown ---
 
@@ -110,7 +111,8 @@ DocRefDict = Dict[str, Any]
 #   surroundingText: str,
 #   codeBlockLanguage: Optional[str],
 #   packageURIs: List[str],
-#   isDestructured: bool
+#   isDestructured: bool,
+#   isVariableResolved: bool,
 # }
 
 def _get_surrounding_text(content: str, start_idx: int, end_idx: int) -> str:
@@ -290,6 +292,7 @@ def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], 
         "codeBlockLanguage": None,
         "packageURIs": [uri] if (uri := imported_names.get(base_raw)) else [],
         "isDestructured": False,
+        "isVariableResolved": False,
     }
 
 def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None) -> List[DocRefDict]:
@@ -307,8 +310,7 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
 
     # Filter out pure noise parts, but don't mark seen for individual string splits unless they're alone
     for i, part in enumerate(parts):
-        if not part or _is_noise_term(part): 
-            continue
+        
             
         is_last = (i == len(parts) - 1)
         term_id = uuid.uuid4().hex
@@ -345,9 +347,13 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             "codeBlockLanguage": None,
             "packageURIs": [uri] if (uri := imported_names.get(base_part)) else [],
             "isDestructured": False,
+            "isVariableResolved": False,
         }
-        refs.append(ref)
         parent_id = term_id
+        if not part or _is_noise_term(part): 
+            continue
+        refs.append(ref)
+
 
     # Populate immediate context mutually, sorted by proximity
     for i, ref in enumerate(refs):
@@ -1473,6 +1479,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             for ref in _extract_inline_call_args(term, line, section_heading, surrounding, seen_terms):
                 all_refs.append(ref)
 
+
     # ==================== Variable Resolution & Context Pass ====================
     # Sort references by line number first so we can resolve variables to their closest preceding definition
     all_refs.sort(key=lambda x: x["lineStart"])
@@ -1589,6 +1596,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             if resolved_term:
                 r["rawText"] = resolved_term
                 r["probableKind"] = resolved_kind
+                r['isVariableResolved'] = True      
             
             if resolved_parent:
                 r["parent"] = resolved_parent
@@ -1611,20 +1619,50 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                 root_id = parent_map[root_id]
             r["rootParentId"] = root_id
 
-    # all_refs is already sorted by lineStart above
+
+     # all_refs is already sorted by lineStart above
     id_to_index = {r["_id"]: r["extractionIndex"] for r in all_refs}
+
+    # Build a quick id -> ref lookup for language/framework filtering below
+    id_to_ref = {r["_id"]: r for r in all_refs}
+    
 
     # Assign contexts to each ref
     for r in all_refs:
         sh = r["sectionHeading"] or "UNKNOWN"
         target_idx = r["extractionIndex"]
+        r_lang = r.get("codeBlockLanguage")
+        r_fw = _get_framework(r.get("codeBlockTags"))
 
-        local_tids = [tid for tid in local_map[sh] if tid != r["_id"]]
+        def _is_lang_fw_compatible(tid: str) -> bool:
+            """Return True if the candidate ref at tid is compatible with the
+            target ref's language and framework constraints.
+
+            A candidate is compatible when:
+            - It has no language/framework of its own (language-neutral), OR
+            - Its language matches the target ref's language (if the target
+              has one), AND its framework matches the target ref's framework
+              (if the target has one).
+            """
+            cand = id_to_ref.get(tid)
+            if not cand:
+                return True
+            cand_lang = cand.get("codeBlockLanguage")
+            cand_fw = _get_framework(cand.get("codeBlockTags"))
+            # Language check: only reject if both sides have a language and they differ
+            if r_lang and cand_lang and cand_lang != r_lang:
+                return False
+            # Framework check: only reject if both sides have a framework and they differ
+            if r_fw and cand_fw and cand_fw != r_fw:
+                return False
+            return True
+
+        local_tids = [tid for tid in local_map[sh] if tid != r["_id"] and _is_lang_fw_compatible(tid)]
         local_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
         r["context"]["local"] = local_tids
-        
-        global_tids = [tid for tid in global_ids if tid != r["_id"]]
+
+        global_tids = [tid for tid in global_ids if tid != r["_id"] and _is_lang_fw_compatible(tid)]
         global_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
         r["context"]["global"] = global_tids
-        
+
         yield r

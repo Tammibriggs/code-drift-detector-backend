@@ -9,6 +9,7 @@ Phases:
   6. Health Score — computes coverage, freshness, drift penalties; writes to Project
 """
 
+from app.doc_extraction.builtin_filter import filter_builtin_references
 import asyncio
 import hashlib
 import re
@@ -30,7 +31,7 @@ from app.doc_extraction.extractor import extract_doc_references
 from app.reconciliation.resolver import resolve_doc_references
 from app.reconciliation.coverage_analyzer import analyze_coverage
 from app.reconciliation.health_score import compute_health_score
-from app.doc_extraction.post_processing import resolve_cross_page_variables, resolve_inline_package_uris, refine_context_references, extract_page_languages
+from app.doc_extraction.post_processing import resolve_cross_page_variables, resolve_inline_package_uris, refine_context_references, extract_page_languages, filter_external_package_references
 from pymongo import UpdateOne
 from app.constants import LANGUAGE_MAPPING
 
@@ -438,11 +439,6 @@ async def run_scan(
         resolve_cross_page_variables(all_doc_refs)
 
         # ============================================================
-        # Context Refinement Pass
-        # ============================================================
-        refine_context_references(all_doc_refs)
-
-        # ============================================================
         # Extract Page Languages and Update DB
         # ============================================================
         page_languages_map = extract_page_languages(all_doc_refs)
@@ -457,25 +453,39 @@ async def run_scan(
             await db.docpages.bulk_write(bulk_ops)
             print(f"[Scan] Updated {len(page_languages_map)} pages with code block languages.")
 
+        # Fetch all code entities for this project from MongoDB early so we can use them in filtering
+        entities_cursor = db.codeentities.find({"projectId": ObjectId(project_id)})
+        all_entities = await entities_cursor.to_list(length=None)
+
+        # Convert ObjectIds to strings for the resolver and filter
+        for e in all_entities:
+            e["_id"] = str(e["_id"])
+
+        # ============================================================ 
+        # Built-in Filter Pass
+        # ============================================================
+        all_doc_refs = filter_builtin_references(all_doc_refs)
+
         # ============================================================
         # Inline Package URI Enrichment Pass
         # ============================================================
         resolve_inline_package_uris(all_doc_refs)
 
+        # ============================================================
+        # External Package Filter Pass
+        # ============================================================
+        all_doc_refs = filter_external_package_references(all_doc_refs, all_entities)
+
+        # ============================================================
+        # Context Refinement Pass
+        # ============================================================
+        refine_context_references(all_doc_refs)
 
         # ============================================================
         # PHASE 4: Reconciliation (progress 75% – 90%)
         # ============================================================
         job["status"] = "reconciling"
         job["progress"] = 75
-
-        # Fetch all code entities for this project from MongoDB
-        entities_cursor = db.codeentities.find({"projectId": ObjectId(project_id)})
-        all_entities = await entities_cursor.to_list(length=None)
-
-        # Convert ObjectIds to strings for the resolver
-        for e in all_entities:
-            e["_id"] = str(e["_id"])
 
         # Run the full reconciliation pipeline
         resolved_links = await resolve_doc_references(
@@ -523,6 +533,7 @@ async def run_scan(
                 "firstSegment": original_ref.get("firstSegment"),
                 "packageURI": original_ref.get("packageURI"),
                 "isDestructured": original_ref.get("isDestructured", False),
+                "isVariableResolved": original_ref.get('isVariableResolved', False),
                 "extractionIndex": original_ref.get("extractionIndex", 0),
                 "surroundingText": original_ref.get("surroundingText"),
                 "resolvedEntityIds": [ObjectId(eid) for eid in link.resolved_entity_ids],

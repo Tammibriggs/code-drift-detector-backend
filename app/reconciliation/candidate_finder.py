@@ -143,6 +143,7 @@ class CandidateFinder:
 
         # Pre-compute normalized names for fuzzy matching
         self._all_normalized = list(self._normalized_to_names.keys())
+        self._candidate_cache = {}
 
     def find_candidates(self, raw_text: str, code_block_language: str | None = None, package_uris: list[str] | None = None, page_languages: list[str] | None = None) -> list[Candidate]:
         """
@@ -150,6 +151,15 @@ class CandidateFinder:
         Returns a list of Candidate objects sorted by match quality.
         """
         base_name = _extract_base_name(raw_text)
+
+        # Cache lookup
+        package_uris_key = tuple(sorted(package_uris)) if package_uris else None
+        page_languages_key = tuple(sorted(page_languages)) if page_languages else None
+        cache_key = (base_name, code_block_language, package_uris_key, page_languages_key)
+
+        if cache_key in self._candidate_cache:
+            return list(self._candidate_cache[cache_key])
+
         qualifier = _extract_qualifier(raw_text)
 
         if not base_name:
@@ -267,7 +277,8 @@ class CandidateFinder:
         # Sort: exact before fuzzy, then by edit distance
         candidates.sort(key=lambda c: (0 if c.match_type == "exact" else 1, c.edit_distance))
 
-        return candidates
+        self._candidate_cache[cache_key] = candidates
+        return list(candidates)
 
     def _make_candidate(self, entity: dict, match_type: str, edit_distance: int) -> Candidate:
         """Create a Candidate from a MongoDB entity dict."""
