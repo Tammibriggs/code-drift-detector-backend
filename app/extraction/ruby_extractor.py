@@ -8,6 +8,7 @@ from typing import Iterator
 from tree_sitter_languages import get_parser
 from app.extraction.base_extractor import BaseExtractor, CodeEntityDict
 from app.extraction.internal_filters import is_internal_name, is_internal_path
+from app.extraction.base_extractor import BaseExtractor, CodeEntityDict, extract_associated_types
 
 
 # Directories/patterns to skip
@@ -233,7 +234,8 @@ class RubyExtractor(BaseExtractor):
                         "parameters": [],
                         "inheritanceChain": [],
                         "aliases": [],
-                        "associatedType": base,
+                        # Accessor points to this extracted class name
+                        "associatedType": [base],
                     }
 
     def _extract_class_fields(
@@ -285,7 +287,8 @@ class RubyExtractor(BaseExtractor):
                             "parameters": [],
                             "inheritanceChain": [],
                             "aliases": [],
-                            "associatedType": None,
+                            # Ruby is untyped — no type info available
+                            "associatedType": [],
                         }
 
         # Pass 2: @var = value assignments in initialize (non-accessor)
@@ -326,7 +329,8 @@ class RubyExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": None,
+                    # Ruby is untyped — no type info available
+                    "associatedType": [],
                 }
 
     def _extract_methods(
@@ -370,7 +374,8 @@ class RubyExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": None,
+                    # Ruby is untyped — no return type info available
+                    "associatedType": [],
                 }
 
             elif child.type == "singleton_method":
@@ -404,7 +409,8 @@ class RubyExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": None,
+                    # Ruby is untyped — no return type info available
+                    "associatedType": [],
                 }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
@@ -455,7 +461,8 @@ class RubyExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": heritage,
                     "aliases": [],
-                    "associatedType": class_name,
+                    # Self-referential: the entity's own name is its associated type
+                    "associatedType": [class_name],
                 }
 
                 # Extract methods from class body
@@ -494,7 +501,8 @@ class RubyExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": mod_name,
+                    # Self-referential: the module name is its own associated type
+                    "associatedType": [mod_name],
                 }
 
                 # Extract methods and recurse, passing alias_records through
@@ -570,5 +578,6 @@ class RubyExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": None,
+                    # Ruby is untyped — no return type info available
+                    "associatedType": [],
                 }

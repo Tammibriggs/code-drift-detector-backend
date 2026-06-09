@@ -29,8 +29,10 @@ from app.doc_extraction.post_processing import resolve_cross_page_variables
 from app.doc_extraction.post_processing import resolve_inline_package_uris
 from app.doc_extraction.post_processing import extract_page_languages
 from app.doc_extraction.post_processing import filter_external_package_references
+from app.extraction.post_processing import process_aliases_and_reexports
 from scripts.evaluate import evaluate as run_evaluation
 from app.doc_extraction.builtin_filter import filter_builtin_references
+from app.constants import PACKAGE_FILES
 
 EXTRACTORS = [
     TypeScriptExtractor(),
@@ -39,27 +41,6 @@ EXTRACTORS = [
     JavaExtractor(),
     RubyExtractor(),
 ]
-
-def _resolve_source_module(specifier: str, language: str | None) -> str:
-    """
-    Resolve a raw module specifier string to a package URI.
-
-    - JS/TS: bare specifiers may contain sub-paths that need stripping.
-      e.g. "@langchain/core/messages" -> "@langchain/core"
-           "langchain/utils"           -> "langchain"
-    - Go/Python/Ruby: specifier IS the package URI already — return as-is.
-      e.g. "example.com/internal/core" -> unchanged
-           "langchain_core.messages"   -> unchanged
-    """
-    if language in ("typescript", "javascript"):
-        # Scoped packages: @scope/name/sub -> @scope/name
-        if specifier.startswith("@"):
-            parts = specifier.split("/")
-            return "/".join(parts[:2]) if len(parts) > 2 else specifier
-        # Plain packages: name/sub -> name
-        if "/" in specifier and not specifier.startswith("."):
-            return specifier.split("/")[0]
-    return specifier
 
 
 def extract_code_entities(src_path: Path) -> List[Dict[str, Any]]:
@@ -80,7 +61,7 @@ def extract_code_entities(src_path: Path) -> List[Dict[str, Any]]:
     # Pre-build package map from relevant manifests
     all_files_for_map = []
     for file_path, rel_path in files_to_scan:
-        if file_path.name in ("package.json", "go.mod", "pyproject.toml", "__init__.py") or file_path.name.endswith(".gemspec"):
+        if file_path.name in PACKAGE_FILES or file_path.name.endswith(".gemspec"):
             try:
                 all_files_for_map.append({"path": rel_path, "content_bytes": file_path.read_bytes()})
             except Exception:
@@ -109,106 +90,11 @@ def extract_code_entities(src_path: Path) -> List[Dict[str, Any]]:
             print(f"Error extracting from {rel_path}: {e}")
 
     # ---- Unified Alias + ReExport Post-Processing ----
-    # Separate alias records from real entities
+    # Separate alias records from real entities, then delegate to the shared
+    # post-processing module which also propagates reExportedFrom to members.
     alias_records = [r for r in all_entities if r.get("type") == "alias"]
     entities = [r for r in all_entities if r.get("type") != "alias"]
-
-    if alias_records and entities:
-        def _is_package_uri_match(ent_pkg: str | None, ref_pkg: str | None) -> bool:
-            if not ent_pkg or not ref_pkg:
-                return False
-            def get_segments(pkg: str) -> list[str]:
-                p = pkg.lower()
-                for char in ('/', '.'):
-                    p = p.replace(char, ' ')
-                return [s for s in p.split() if s]
-            ent_segs = get_segments(ent_pkg)
-            ref_segs = get_segments(ref_pkg)
-            if not ent_segs or not ref_segs:
-                return False
-            if len(ent_segs) <= len(ref_segs):
-                if ref_segs[:len(ent_segs)] == ent_segs:
-                    return True
-            if len(ref_segs) <= len(ent_segs):
-                if ent_segs[:len(ref_segs)] == ref_segs:
-                    return True
-            return False
-
-        # Build (name, language) -> list of entities for fast lookup
-        entity_by_name_lang: Dict[tuple[str, str], list[Dict]] = {}
-        for ent in entities:
-            lang = ent.get("language")
-            entity_by_name_lang.setdefault((ent["name"], lang), []).append(ent)
-
-        # Build alias graph for chain resolution (name, packageURI, lang) -> originalName
-        alias_graph: Dict[tuple[str, str, str], str] = {}
-        for a in alias_records:
-            lang = a.get("language")
-            pkg = get_package_uri(a.get("filePath", ""), package_map) or ""
-            alias_graph[(a["name"], pkg, lang)] = a["originalName"]
-
-        # Process each alias record
-        for alias in alias_records:
-            lang = alias.get("language")
-            alias_name = alias["name"]
-            original_name = alias["originalName"]
-            source_module = alias.get("sourceModule")  # None for local aliases
-
-            # --- Part 1: Alias merge (alias_name -> entity.aliases[]) ---
-            # Skip wildcard re-exports (name="*") — they have no alias to register
-            if alias_name != original_name and alias_name != "*":
-                alias_pkg = get_package_uri(alias.get("filePath", ""), package_map) or ""
-                # Chain-resolve originalName to the real defining entity within the same package
-                current = original_name
-                for _ in range(10):
-                    has_entity = any(_is_package_uri_match(ent.get("packageURI"), alias_pkg) for ent in entity_by_name_lang.get((current, lang), []))
-                    if (current, alias_pkg, lang) in alias_graph and not has_entity:
-                        current = alias_graph[(current, alias_pkg, lang)]
-                    else:
-                        break
-                target = None
-                for ent in entity_by_name_lang.get((current, lang), []):
-                    if _is_package_uri_match(ent.get("packageURI"), alias_pkg):
-                        target = ent
-                        break
-                if target and target.get("type") in ("class", "function"):
-                    if alias_name not in target.get("aliases", []):
-                        target.setdefault("aliases", []).append(alias_name)
-
-            # --- Part 2: ReExport merge (sourceModule -> entity.reExportedFrom[]) ---
-            if source_module:
-                # Determine the package URI of the file doing the re-exporting
-                re_exporting_pkg = get_package_uri(alias.get("filePath", ""), package_map)
-                if not re_exporting_pkg:
-                    continue
-
-                # Resolve the source module specifier to a package URI
-                src_pkg = _resolve_source_module(source_module, lang)
-                
-                # If relative/local import, package remains the same
-                target_pkg = re_exporting_pkg if src_pkg.startswith(".") else src_pkg
-
-                if alias_name == "*":
-                    # Wildcard re-export: annotate ALL entities from the source package
-                    for ent in entities:
-                        if ent.get("language") == lang and _is_package_uri_match(ent.get("packageURI"), target_pkg):
-                            if re_exporting_pkg != ent.get("packageURI"):
-                                if re_exporting_pkg not in ent.get("reExportedFrom", []):
-                                    ent.setdefault("reExportedFrom", []).append(re_exporting_pkg)
-                else:
-                    # Named re-export: find entity by originalName (its canonical name) in target_pkg
-                    target = None
-                    for ent in entity_by_name_lang.get((original_name, lang), []):
-                        if _is_package_uri_match(ent.get("packageURI"), target_pkg):
-                            target = ent
-                            break
-                    if target and re_exporting_pkg != target.get("packageURI"):
-                        if re_exporting_pkg not in target.get("reExportedFrom", []):
-                            target.setdefault("reExportedFrom", []).append(re_exporting_pkg)
-                        # If renamed during re-export, register as alias on the target entity
-                        if alias_name != original_name:
-                            if alias_name not in target.get("aliases", []):
-                                target.setdefault("aliases", []).append(alias_name)
+    entities = process_aliases_and_reexports(alias_records, entities, package_map)
 
     print(f"  Resolved {len(alias_records)} aliases across {len(entities)} entities")
 
@@ -249,11 +135,11 @@ def extract_doc_refs(docs_path: Path) -> List[Dict[str, Any]]:
 async def main():
     parser = argparse.ArgumentParser(description="Consolidated Extraction and Resolution Pipeline")
     parser.add_argument("--src", default="/home/tammibriggs/Downloads/langchain-sdks", help="Path to source code directory")
-    parser.add_argument("--docs", default="/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/test-docs/langchain", help="Path to documentation directory or file")
+    parser.add_argument("--docs", default="/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain", help="Path to documentation directory or file")
     parser.add_argument("--output", default="resolution_results.json", help="Output JSON file for results")
     parser.add_argument("--report", default="pipeline_report.txt", help="Output report file")
     parser.add_argument("--gt", default="langchain_ground_truth.json", help="Path to ground truth JSON file for evaluation")
-    parser.add_argument("--eval-report", default="evaluation_report.txt", help="Path to evaluation report file")
+    parser.add_argument("--eval-report", default="evaluation_report.log", help="Path to evaluation report file")
     parser.add_argument("--language", help="Override primary language for stdlib filtering")
     
     args = parser.parse_args()
@@ -363,7 +249,7 @@ async def main():
                 
         resolutions = []
         if r.resolved_entity_ids:
-            for n, p, f, m, t, pu, ls, le in zip(r.resolved_entity_names, r.resolved_entity_parents, entity_file_paths, r.match_types, r.resolved_entity_types, r.resolved_entity_package_uris, r.resolved_entity_line_starts, r.resolved_entity_line_ends):
+            for n, p, f, m, t, pu, assc, ls, le in zip(r.resolved_entity_names, r.resolved_entity_parents, entity_file_paths, r.match_types, r.resolved_entity_types, r.resolved_entity_package_uris, r.resolved_associated_type, r.resolved_entity_line_starts, r.resolved_entity_line_ends):
                 resolutions.append({
                     "entity_name": n,
                     "entity_parent": p,
@@ -371,6 +257,7 @@ async def main():
                     "match_type": m,
                     "entity_type": t,
                     "packageURI": pu,
+                    "associatedType": assc,
                     "lineStart": ls,
                     "lineEnd": le,
                 })
@@ -385,8 +272,13 @@ async def main():
         output_data.append(item)
         
     # Save extracted entities and doc refs separately for GT building
-    with open("extracted_entities.json", "w") as f:
-        json.dump(entities, f, indent=2)
+    try:
+        with open("extracted_entities.json", "w") as f:
+            json.dump(entities, f, indent=2)
+    except OSError:
+        with open("/tmp/extracted_entities.json", "w") as f:
+            json.dump(entities, f, indent=2)
+        print("Warning: Wrote extracted_entities.json to /tmp due to read-only filesystem")
         
     # Map IDs to rawText for better readability in the saved JSON
     id_to_text = {ref["_id"]: ref["rawText"] for ref in doc_refs}
@@ -414,8 +306,13 @@ async def main():
 
         clean_doc_refs.append(c_ref)
         
-    with open("extracted_doc_refs.json", "w") as f:
-        json.dump(clean_doc_refs, f, indent=2)
+    try:
+        with open("extracted_doc_refs.json", "w") as f:
+            json.dump(clean_doc_refs, f, indent=2)
+    except OSError:
+        with open("/tmp/extracted_doc_refs.json", "w") as f:
+            json.dump(clean_doc_refs, f, indent=2)
+        print("Warning: Wrote extracted_doc_refs.json to /tmp due to read-only filesystem")
         
     with open(f"{args.output}", "w") as f:
         json.dump(output_data, f, indent=2)
@@ -476,7 +373,7 @@ async def main():
     except Exception as e:
         print(f"Error running evaluation: {e}")
         
-    # Run the automated extraction tests
+    # Run the automated doc extraction tests
     test_script_path = Path(__file__).parent.parent / "test" / "test_extracted_doc_refs.py"
     if test_script_path.exists():
         result = subprocess.run([sys.executable, str(test_script_path)], capture_output=True, text=True)
@@ -503,5 +400,32 @@ async def main():
             # If passed, print the clean output
             print(result.stdout)
 
+    # Run the automated code entity extraction tests
+    entity_test_script_path = Path(__file__).parent.parent / "test" / "test_extracted_entities.py"
+    if entity_test_script_path.exists():
+        result = subprocess.run([sys.executable, str(entity_test_script_path)], capture_output=True, text=True)
+        if result.returncode != 0:
+            # Log the full detailed output locally to test_failures.log
+            log_path = Path("test_failures.log")
+            with open(log_path, "w") as lf:
+                lf.write(result.stdout)
+                if result.stderr:
+                    lf.write("\n=== STDERR ===\n")
+                    lf.write(result.stderr)
+            
+            # Print a concise summary instead of spamming JSON lines
+            summary_lines = []
+            for line in result.stdout.splitlines():
+                if "❌ Error:" in line or "Length check" in line or "Running Code Entity" in line:
+                    summary_lines.append(line)
+            
+            print("\n" + "\n".join(summary_lines))
+            print(f"\n❌ Pipeline failed because the automated code entity extraction tests failed.")
+            print(f"Detailed failure logs saved to: {log_path.resolve()}")
+            sys.exit(result.returncode)
+        else:
+            # If passed, print the clean output
+            print(result.stdout)
+            
 if __name__ == "__main__":
     asyncio.run(main())

@@ -6,9 +6,10 @@ accessor fields, parameters, and class inheritance.
 
 from typing import Iterator
 from tree_sitter_languages import get_parser, get_language
-from app.extraction.base_extractor import BaseExtractor, CodeEntityDict
+from app.extraction.base_extractor import BaseExtractor, CodeEntityDict, extract_associated_types
 from app.extraction.internal_filters import is_internal_name, is_internal_path, has_internal_annotation
 
+LANGUAGE = 'typescript'
 
 # File extensions this extractor handles
 TS_EXTENSIONS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".cts", ".cjs"}
@@ -181,21 +182,22 @@ class TypeScriptExtractor(BaseExtractor):
 
     def _extract_class_heritage(self, class_node, source_bytes: bytes) -> list[str]:
         """
-        Extract inheritance chain from a class declaration.
-        Handles 'extends' and 'implements' clauses.
-        Returns list of parent class/interface names.
+        Extract inheritance chain from a class or interface declaration.
+        Handles:
+          - Classes: 'class_heritage' node with 'extends_clause' / 'implements_clause'
+          - Interfaces: 'extends_type_clause' node (separate from class heritage)
+        Returns list of parent class/interface names (generics stripped to base name).
         """
         heritage = []
         for child in class_node.children:
             if child.type == "class_heritage":
+                # Classes: extends ClassName / implements InterfaceA, InterfaceB
                 for clause in child.children:
-                    # extends_clause or implements_clause
                     if clause.type in ("extends_clause", "implements_clause"):
                         for type_node in clause.children:
                             # Skip the keyword itself ('extends', 'implements')
                             if type_node.type in ("extends", "implements"):
                                 continue
-                            # Type identifiers, generic types, etc.
                             if type_node.type in (
                                 "identifier", "type_identifier",
                                 "generic_type", "member_expression",
@@ -204,8 +206,97 @@ class TypeScriptExtractor(BaseExtractor):
                                 # For generic types like Array<T>, extract just the base name
                                 if "<" in name:
                                     name = name.split("<")[0].strip()
-                                # For member expressions like API.Base, keep as-is
                                 heritage.append(name)
+
+            elif child.type == "extends_type_clause":
+                # Interfaces: extends TypeA<X>, TypeB
+                # Tree-sitter parses this as a separate node (not inside class_heritage).
+                for type_node in child.children:
+                    if type_node.type == "extends":
+                        continue
+                    if type_node.type in (
+                        "identifier", "type_identifier",
+                        "generic_type", "member_expression",
+                    ):
+                        name = self._get_node_text(type_node, source_bytes)
+                        if "<" in name:
+                            name = name.split("<")[0].strip()
+                        heritage.append(name)
+
+        return heritage
+
+    def _extract_type_heritage(self, decl, source_bytes: bytes) -> list[str]:
+        """
+        Extract an inheritance-like chain from a type_alias_declaration body.
+        Collects the named constituent types from:
+          - Union types  (A | B | C)  → [A, B, C]
+          - Intersection types (A & B) → [A, B]
+          - Conditional types (C extends X ? A : B) → result branches only [A, B]
+            (the condition types are intentionally excluded)
+        Generic base names are stripped: Array<T> → Array.
+        """
+        value_node = decl.child_by_field_name("value")
+        if not value_node:
+            return []
+
+        heritage: list[str] = []
+        seen: set[str] = set()
+
+        def _collect(node) -> None:
+            """Recursively walk a type node and append named types to heritage."""
+            if node.type in ("type_identifier", "identifier"):
+                # Bare named type (e.g. HumanMessage, BaseStream)
+                name = self._get_node_text(node, source_bytes)
+                if name not in seen:
+                    seen.add(name)
+                    heritage.append(name)
+
+            elif node.type == "generic_type":
+                # Generic type like Array<T> or BaseStream<State, ToolCall, Bag>
+                # Capture only the base name, not the type arguments.
+                name_node = node.child_by_field_name("name")
+                if name_node:
+                    name = self._get_node_text(name_node, source_bytes)
+                    if name not in seen:
+                        seen.add(name)
+                        heritage.append(name)
+
+            elif node.type in ("union_type", "intersection_type"):
+                # Union: A | B | C  (tree-sitter builds left-associatively)
+                # Intersection: A & B
+                # Walk all arms, skipping the operator tokens.
+                for child in node.children:
+                    if child.type in ("|", "&"):
+                        continue
+                    _collect(child)
+
+            elif node.type == "conditional_type":
+                # SomeType extends Constraint ? TrueResult : FalseResult
+                # Only collect the *result* types (true and false branches),
+                # NOT the condition types (SomeType / Constraint), because
+                # the condition predicates are not meaningful as "parents".
+                # Children order: [left, 'extends', right, '?', true, ':', false]
+                found_question = False
+                found_colon = False
+                for child in node.children:
+                    if child.type == "?":
+                        found_question = True
+                    elif child.type == ":":
+                        found_colon = True
+                    elif found_question and not found_colon:
+                        # True branch
+                        _collect(child)
+                    elif found_colon:
+                        # False branch (may itself be a nested conditional_type)
+                        _collect(child)
+
+            elif node.type == "parenthesized_type":
+                # Strip surrounding parens and recurse
+                for child in node.children:
+                    if child.type not in ("(", ")"):
+                        _collect(child)
+
+        _collect(value_node)
         return heritage
 
     def _extract_type_name_from_annotation(self, node, source_bytes: bytes) -> str:
@@ -383,7 +474,8 @@ class TypeScriptExtractor(BaseExtractor):
                 "isSupportingType": False,
                 "parameters": [],
                 "inheritanceChain": [],
-                "associatedType": instantiated_class,
+                # Accessor points directly to this extracted clean class name
+                "associatedType": [instantiated_class],
             }
 
     def _extract_class_fields(
@@ -435,10 +527,11 @@ class TypeScriptExtractor(BaseExtractor):
                 continue
 
             # Extract type annotation for associatedType
-            assoc_type = None
+            assoc_type: list[str] = []
             for child in member.children:
                 if child.type == "type_annotation":
-                    assoc_type = self._extract_named_type_text(child, source_bytes)
+                    raw_text = self._get_node_text(child, source_bytes).lstrip(": ").strip()
+                    assoc_type = extract_associated_types(raw_text, LANGUAGE)
                     break
 
             # Build signature from the full field text
@@ -457,6 +550,7 @@ class TypeScriptExtractor(BaseExtractor):
                 "parameters": [],
                 "inheritanceChain": [],
                 "aliases": [],
+                # Extract named types from the raw field type annotation
                 "associatedType": assoc_type,
             }
 
@@ -479,8 +573,11 @@ class TypeScriptExtractor(BaseExtractor):
         if not body:
             return
 
-        # Pre-scan: collect method names that have at least one bodyless overload stub
+        # Pre-scan: collect method names that have at least one bodyless overload stub.
+        # Also accumulate return type tokens from all stubs for merging into the concrete impl.
         overloaded_names: set[str] = set()
+        # name -> accumulated associated type tokens from stubs
+        overload_stub_types: dict[str, list[str]] = {}
         for member in body.children:
             if member.type != "method_definition":
                 continue
@@ -489,7 +586,17 @@ class TypeScriptExtractor(BaseExtractor):
             if not has_body:
                 name_node = member.child_by_field_name("name")
                 if name_node:
-                    overloaded_names.add(self._get_node_text(name_node, source_bytes))
+                    stub_name = self._get_node_text(name_node, source_bytes)
+                    overloaded_names.add(stub_name)
+                    # Accumulate return type tokens from this stub
+                    stub_return = self._extract_return_type(member, source_bytes)
+                    existing = overload_stub_types.get(stub_name, [])
+                    seen_in_existing = set(existing)
+                    for t in extract_associated_types(stub_return, LANGUAGE):
+                        if t not in seen_in_existing:
+                            existing.append(t)
+                            seen_in_existing.add(t)
+                    overload_stub_types[stub_name] = existing
 
         for member in body.children:
             # Skip non-method nodes (braces, properties, field definitions)
@@ -533,6 +640,17 @@ class TypeScriptExtractor(BaseExtractor):
             if is_internal_name(method_name, language="typescript"):
                 continue
 
+            # Merge stub types (more typed) with the concrete impl return type, deduplicating.
+            # Stubs come first since the implementation body often has `any` or no return annotation.
+            impl_types = extract_associated_types(self._extract_return_type(member, source_bytes), LANGUAGE)
+            stub_types = overload_stub_types.get(method_name, [])
+            seen_merged: set[str] = set(stub_types)
+            merged_types = list(stub_types)
+            for t in impl_types:
+                if t not in seen_merged:
+                    merged_types.append(t)
+                    seen_merged.add(t)
+
             yield {
                 "name": method_name,
                 "type": "method",
@@ -547,7 +665,8 @@ class TypeScriptExtractor(BaseExtractor):
                 "isOverloaded": method_name in overloaded_names,
                 "parameters": self._extract_parameters(member, source_bytes),
                 "inheritanceChain": [],
-                "associatedType": self._extract_return_type(member, source_bytes),
+                # Stub types first (more typed), then impl return type; deduplicated
+                "associatedType": merged_types,
             }
 
     def _extract_named_type_text(self, node, source_bytes: bytes) -> str | None:
@@ -590,10 +709,11 @@ class TypeScriptExtractor(BaseExtractor):
                 if is_internal_name(prop_name, language="typescript"):
                     continue
 
-                assoc_type = None
+                assoc_type = []
                 for c in child.children:
                     if c.type == "type_annotation":
-                        assoc_type = self._extract_named_type_text(c, source_bytes)
+                        raw_text = self._get_node_text(c, source_bytes).lstrip(": ").strip()
+                        assoc_type = extract_associated_types(raw_text, LANGUAGE)
                         break
 
                 yield {
@@ -637,7 +757,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": self._extract_return_type(child, source_bytes),
+                    "associatedType": extract_associated_types(self._extract_return_type(child, source_bytes), LANGUAGE),
                 }
 
     def _extract_interface_members(
@@ -732,7 +852,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": None,
+                    "associatedType": [],
                 }
 
             elif child.type == "property_identifier":
@@ -751,7 +871,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": None,
+                    "associatedType": [],
                 }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
@@ -781,6 +901,8 @@ class TypeScriptExtractor(BaseExtractor):
         alias_records: list[dict] = []
         # Top-level function names that have at least one bodyless overload stub
         top_level_overloaded: set[str] = set()
+        # name -> accumulated associated type tokens from top-level @overload stubs
+        top_level_overload_types: dict[str, list[str]] = {}
         # Maps local imported name -> source module string (for import-then-export detection)
         # e.g. import { AIMessage } from "@langchain/core" -> import_sources["AIMessage"] = "@langchain/core"
         import_sources: dict[str, str] = {}
@@ -845,19 +967,40 @@ class TypeScriptExtractor(BaseExtractor):
                                 if n:
                                     nm = self._get_node_text(n, source_bytes)
                                     exported_names.setdefault(nm, []).append(nm)
+                                # If RHS is a bare identifier, this is a variable alias:
+                                # e.g. `export const useStream = injectStream`
+                                v = var_decl.child_by_field_name("value")
+                                if n and v and v.type in ("identifier", "type_identifier"):
+                                    alias_nm = self._get_node_text(n, source_bytes)
+                                    orig_nm = self._get_node_text(v, source_bytes)
+                                    if alias_nm != orig_nm:
+                                        alias_records.append({
+                                            "type": "alias",
+                                            "name": alias_nm,
+                                            "originalName": orig_nm,
+                                            "filePath": file_path,
+                                        })
                     else:
                         # `export function foo`, `export class Foo`, `export interface Foo`, etc.
                         n = decl.child_by_field_name("name")
                         if n:
                             nm = self._get_node_text(n, source_bytes)
                             exported_names.setdefault(nm, []).append(nm)
-                    # Detect `export function foo(a: T): void;` overload stubs (no body)
-                    if decl.type == "function_declaration":
-                        has_body = any(c.type == "statement_block" for c in decl.children)
+                    if decl.type in ("function_declaration", "function_signature"):
+                        has_body = decl.type == "function_declaration" and any(c.type == "statement_block" for c in decl.children)
                         if not has_body:
                             name_node = decl.child_by_field_name("name")
                             if name_node:
-                                top_level_overloaded.add(self._get_node_text(name_node, source_bytes))
+                                stub_name = self._get_node_text(name_node, source_bytes)
+                                top_level_overloaded.add(stub_name)
+                                stub_return = self._extract_return_type(decl, source_bytes)
+                                existing = top_level_overload_types.get(stub_name, [])
+                                seen_in_existing = set(existing)
+                                for t in extract_associated_types(stub_return, LANGUAGE):
+                                    if t not in seen_in_existing:
+                                        existing.append(t)
+                                        seen_in_existing.add(t)
+                                top_level_overload_types[stub_name] = existing
                     continue
 
                 # `export default Foo`
@@ -1000,12 +1143,22 @@ class TypeScriptExtractor(BaseExtractor):
             # --- Detect top-level function overload stubs ---
             # A non-exported function_declaration without a statement_block body is an overload stub.
             # Exported stubs are handled inside the export_statement branch above.
-            elif child.type == "function_declaration":
-                has_body = any(c.type == "statement_block" for c in child.children)
+            elif child.type in ("function_declaration", "function_signature"):
+                has_body = child.type == "function_declaration" and any(c.type == "statement_block" for c in child.children)
                 if not has_body:
                     name_node = child.child_by_field_name("name")
                     if name_node:
-                        top_level_overloaded.add(self._get_node_text(name_node, source_bytes))
+                        stub_name = self._get_node_text(name_node, source_bytes)
+                        top_level_overloaded.add(stub_name)
+                        # Accumulate return type tokens from this detached stub
+                        stub_return = self._extract_return_type(child, source_bytes)
+                        existing = top_level_overload_types.get(stub_name, [])
+                        seen_in_existing = set(existing)
+                        for t in extract_associated_types(stub_return, LANGUAGE):
+                            if t not in seen_in_existing:
+                                existing.append(t)
+                                seen_in_existing.add(t)
+                        top_level_overload_types[stub_name] = existing
 
         # ============================================================
         # PASS 2: Process declarations (inline exports + detached exports)
@@ -1031,6 +1184,16 @@ class TypeScriptExtractor(BaseExtractor):
                 if not has_body:
                     return
 
+                # Merge stub types (more typed) with the concrete impl return type, deduplicating.
+                impl_types = extract_associated_types(self._extract_return_type(decl, source_bytes), LANGUAGE)
+                stub_types = top_level_overload_types.get(name, [])
+                seen_merged = set(stub_types)
+                merged_types = list(stub_types)
+                for t in impl_types:
+                    if t not in seen_merged:
+                        merged_types.append(t)
+                        seen_merged.add(t)
+
                 entity = {
                     "name": name,
                     "type": "function",
@@ -1046,7 +1209,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(decl, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": self._extract_return_type(decl, source_bytes),
+                    "associatedType": merged_types,
                 }
 
             elif decl.type == "lexical_declaration":
@@ -1104,7 +1267,7 @@ class TypeScriptExtractor(BaseExtractor):
                             "parameters": self._extract_parameters(fn_node, source_bytes),
                             "inheritanceChain": [],
                             "aliases": [],
-                            "associatedType": self._extract_return_type(fn_node, source_bytes),
+                            "associatedType": extract_associated_types(self._extract_return_type(fn_node, source_bytes), LANGUAGE),
                         }
                     if entity:
                         yield entity
@@ -1137,7 +1300,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": heritage,
                     "aliases": [],
-                    "associatedType": name,
+                    "associatedType": [name],
                 }
                 yield entity
 
@@ -1185,7 +1348,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": heritage,
                     "aliases": [],
-                    "associatedType": name,
+                    "associatedType": [name],
                 }
                 yield entity
 
@@ -1217,9 +1380,12 @@ class TypeScriptExtractor(BaseExtractor):
                     "isExported": True,
                     "isSupportingType": True,
                     "parameters": [],
-                    "inheritanceChain": [],
+                    # Collect named types from the type alias body:
+                    # union arms (A | B | C), intersection constituents (A & B),
+                    # and result branches of conditional types (C extends X ? A : B).
+                    "inheritanceChain": self._extract_type_heritage(decl, source_bytes),
                     "aliases": [],
-                    "associatedType": name,
+                    "associatedType": [name],
                 }
                 yield entity
 
@@ -1253,7 +1419,7 @@ class TypeScriptExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": name,
+                    "associatedType": [name],
                 }
                 yield entity
 
@@ -1352,7 +1518,7 @@ class TypeScriptExtractor(BaseExtractor):
                             "parameters": self._extract_parameters(fn_node, source_bytes),
                             "inheritanceChain": [],
                             "aliases": [],
-                            "associatedType": self._extract_return_type(fn_node, source_bytes),
+                            "associatedType": extract_associated_types(self._extract_return_type(fn_node, source_bytes), LANGUAGE),
                         }
 
         # Yield all alias records at the end

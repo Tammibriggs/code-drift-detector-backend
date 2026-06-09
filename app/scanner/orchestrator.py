@@ -32,6 +32,7 @@ from app.reconciliation.resolver import resolve_doc_references
 from app.reconciliation.coverage_analyzer import analyze_coverage
 from app.reconciliation.health_score import compute_health_score
 from app.doc_extraction.post_processing import resolve_cross_page_variables, resolve_inline_package_uris, refine_context_references, extract_page_languages, filter_external_package_references
+from app.extraction.post_processing import process_aliases_and_reexports
 from pymongo import UpdateOne
 from app.constants import LANGUAGE_MAPPING
 
@@ -100,26 +101,6 @@ def _detect_languages(file_paths: list[str]) -> set[str]:
     return languages
 
 
-def _resolve_source_module(specifier: str, language: str | None) -> str:
-    """
-    Resolve a raw module specifier string to a package URI.
-
-    - JS/TS: bare specifiers may contain sub-paths that need stripping.
-      e.g. "@langchain/core/messages" -> "@langchain/core"
-           "langchain/utils"           -> "langchain"
-    - Go/Python/Ruby: specifier IS the package URI already — return as-is.
-      e.g. "example.com/internal/core" -> unchanged
-           "langchain_core.messages"   -> unchanged
-    """
-    if language in ("typescript", "javascript"):
-        # Scoped packages: @scope/name/sub -> @scope/name
-        if specifier.startswith("@"):
-            parts = specifier.split("/")
-            return "/".join(parts[:2]) if len(parts) > 2 else specifier
-        # Plain packages: name/sub -> name
-        if "/" in specifier and not specifier.startswith("."):
-            return specifier.split("/")[0]
-    return specifier
 
 
 async def run_scan(
@@ -218,104 +199,12 @@ async def run_scan(
                             continue
 
             # ---- Unified Alias + ReExport Post-Processing ----
-            # Resolve alias chains transitively (entities.aliases[]) and
-            # populate reExportedFrom[] for cross-package re-export tracking.
+            # Delegate to the shared module which resolves alias chains,
+            # populates reExportedFrom[], and propagates it to class/type members.
             if aliases_for_repo and entities_for_repo:
-                def _is_package_uri_match(ent_pkg: str | None, ref_pkg: str | None) -> bool:
-                    if not ent_pkg or not ref_pkg:
-                        return False
-                    def get_segments(pkg: str) -> list[str]:
-                        p = pkg.lower()
-                        for char in ('/', '.'):
-                            p = p.replace(char, ' ')
-                        return [s for s in p.split() if s]
-                    ent_segs = get_segments(ent_pkg)
-                    ref_segs = get_segments(ref_pkg)
-                    if not ent_segs or not ref_segs:
-                        return False
-                    if len(ent_segs) <= len(ref_segs):
-                        if ref_segs[:len(ent_segs)] == ent_segs:
-                            return True
-                    if len(ref_segs) <= len(ent_segs):
-                        if ent_segs[:len(ent_segs)] == ref_segs:
-                            return True
-                    return False
-
-                # Build (name, language) -> list of entities for fast lookup
-                entity_by_name_lang: dict[tuple[str, str], list[dict]] = {}
-                for ent in entities_for_repo:
-                    lang = ent.get("language")
-                    entity_by_name_lang.setdefault((ent["name"], lang), []).append(ent)
-
-                # Build alias graph: (alias_name, packageURI, language) -> originalName
-                alias_graph: dict[tuple[str, str, str], str] = {}
-                for alias in aliases_for_repo:
-                    lang = alias.get("language")
-                    pkg = get_package_uri(alias.get("filePath", ""), package_map) or ""
-                    alias_graph[(alias["name"], pkg, lang)] = alias["originalName"]
-
-                # Process each alias record
-                for alias in aliases_for_repo:
-                    lang = alias.get("language")
-                    alias_name = alias["name"]
-                    original_name = alias["originalName"]
-                    source_module = alias.get("sourceModule")  # None for local aliases
-
-                    # --- Part 1: Alias merge (alias_name -> entity.aliases[]) ---
-                    # Skip wildcard re-exports (name="*") — they have no alias to register
-                    if alias_name != original_name and alias_name != "*":
-                        alias_pkg = get_package_uri(alias.get("filePath", ""), package_map) or ""
-                        # Chain-resolve originalName to the real defining entity within the same package
-                        current = original_name
-                        for _ in range(10):
-                            has_entity = any(_is_package_uri_match(ent.get("packageURI"), alias_pkg) for ent in entity_by_name_lang.get((current, lang), []))
-                            if (current, alias_pkg, lang) in alias_graph and not has_entity:
-                                current = alias_graph[(current, alias_pkg, lang)]
-                            else:
-                                break
-                        target = None
-                        for ent in entity_by_name_lang.get((current, lang), []):
-                            if _is_package_uri_match(ent.get("packageURI"), alias_pkg):
-                                target = ent
-                                break
-                        if target and target.get("type") in ("class", "function"):
-                            if alias_name not in target.get("aliases", []):
-                                target.setdefault("aliases", []).append(alias_name)
-
-                    # --- Part 2: ReExport merge (sourceModule -> entity.reExportedFrom[]) ---
-                    if source_module:
-                        # Determine the package URI of the file doing the re-exporting
-                        re_exporting_pkg = get_package_uri(alias.get("filePath", ""), package_map)
-                        if not re_exporting_pkg:
-                            continue
-
-                        # Resolve the raw module specifier to a canonical package URI
-                        src_pkg = _resolve_source_module(source_module, lang)
-                        
-                        # If relative/local import, package remains the same
-                        target_pkg = re_exporting_pkg if src_pkg.startswith(".") else src_pkg
-
-                        if alias_name == "*":
-                            # Wildcard re-export: annotate ALL entities from the source package
-                            for ent in entities_for_repo:
-                                if ent.get("language") == lang and _is_package_uri_match(ent.get("packageURI"), target_pkg):
-                                    if re_exporting_pkg != ent.get("packageURI"):
-                                        if re_exporting_pkg not in ent.get("reExportedFrom", []):
-                                            ent.setdefault("reExportedFrom", []).append(re_exporting_pkg)
-                        else:
-                            # Named re-export: find entity by originalName (its canonical name) in target_pkg
-                            target = None
-                            for ent in entity_by_name_lang.get((original_name, lang), []):
-                                if _is_package_uri_match(ent.get("packageURI"), target_pkg):
-                                    target = ent
-                                    break
-                            if target and re_exporting_pkg != target.get("packageURI"):
-                                if re_exporting_pkg not in target.get("reExportedFrom", []):
-                                    target.setdefault("reExportedFrom", []).append(re_exporting_pkg)
-                                # If renamed during re-export, register as alias on the target entity
-                                if alias_name != original_name:
-                                    if alias_name not in target.get("aliases", []):
-                                        target.setdefault("aliases", []).append(alias_name)
+                entities_for_repo = process_aliases_and_reexports(
+                    aliases_for_repo, entities_for_repo, package_map
+                )
 
             # Upsert entities into MongoDB (full re-index)
             if entities_for_repo:

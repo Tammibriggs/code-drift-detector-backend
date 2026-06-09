@@ -41,6 +41,9 @@ def refine_context_references(doc_refs: List[Dict[str, Any]]):
                 ref["context"]["immediate"] = [cid for cid in ref["context"]["immediate"] if refs_by_id.get(cid)] 
                 continue  # Immediate is already set correctly; skip dedup
 
+        ref_raw = ref.get("rawText") or ""
+        ref_name = ref_raw.split('(')[0].strip()
+
         seen_keys = set() # Set of (normalized_name, first_packageURI)
         new_ctx = {
             "immediate": [],
@@ -71,6 +74,10 @@ def refine_context_references(doc_refs: List[Dict[str, Any]]):
                 if not name:
                     continue
                 
+                # Exclude context references with the same name as the reference itself to avoid self-reference noise.
+                if ref_name and name == ref_name:
+                    continue
+
                 # Determine first packageURI for dedup key (use first element of list)
                 package_uris = context_ref.get("packageURIs") or []
                 
@@ -329,30 +336,38 @@ def resolve_inline_package_uris(doc_refs: List[Dict[str, Any]]) -> int:
     enriched_count = 0
 
     for ref in doc_refs:
-        # Enrich inline_code refs AND specific code_block refs (type_like, or standalone callables)
+        # Enrich inline_code refs, specific code_block refs (type_like, or standalone callables),
+        # and same-segment code_block refs (where firstSegment equals rawText).
         source = ref.get("extractionSource")
         kind = ref.get("probableKind")
         first_seg = ref.get("firstSegment")
+        raw = ref.get("rawText", "")
         
         is_inline = (source == "inline_code")
         is_type_like_code_block = (source == "code_block" and kind == "type_like")
         is_standalone_callable_code_block = (source == "code_block" and kind == "callable" and not first_seg)
+        is_same_seg_code_block = (source == "code_block" and first_seg and first_seg == raw)
         
-        if not (is_inline or is_type_like_code_block or is_standalone_callable_code_block):
+        if not (is_inline or is_type_like_code_block or is_standalone_callable_code_block or is_same_seg_code_block):
             continue
         if ref.get("packageURIs"):
             continue
 
-        raw = ref.get("rawText", "")
         base = raw.split("(")[0].strip()
         if not base:
             continue
 
-        # Check cache first
+        # Determine if we should allow global cross-page fallback search.
+        # Highly generic single-segment code block references (e.g. 'z') should only resolve 
+        # to imports/references on the same page to avoid global variable name collisions.
+        allow_fallback = not is_same_seg_code_block
+
+        # Check cache first (cache_key must include allow_fallback to avoid cache pollution
+        # between restricted same-page lookups and fallback-allowed global lookups).
         page_id = str(ref.get("docPageId") or ref.get("filePath") or "")
         lang = ref.get("codeBlockLanguage")
         page_langs = ref.get("pageLanguages") or []
-        cache_key = (page_id, base, lang)
+        cache_key = (page_id, base, lang, allow_fallback)
 
         if cache_key in uri_cache:
             cached = uri_cache[cache_key]
@@ -377,8 +392,8 @@ def resolve_inline_package_uris(doc_refs: List[Dict[str, Any]]) -> int:
                 if uri:
                     all_uris.add(uri)
                     
-        # FALLBACK: If no URIs found on the same page, try cross-page
-        if not all_uris:
+        # FALLBACK: If no URIs found on the same page, try cross-page if fallback is allowed.
+        if not all_uris and allow_fallback:
             cross_page_refs = name_to_uri_refs.get(base, [])
             for match_ref in cross_page_refs:
                 match_lang = match_ref.get("codeBlockLanguage")

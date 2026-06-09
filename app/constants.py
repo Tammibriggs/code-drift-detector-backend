@@ -2,6 +2,8 @@
 Global constants shared across the application.
 """
 
+PACKAGE_FILES = {"package.json", "go.mod", "pyproject.toml", "__init__.py"}
+
 # Normalized language mapping for extracted entities and code blocks.
 # Maps file extensions and aliases to the canonical language name.
 LANGUAGE_MAPPING = {

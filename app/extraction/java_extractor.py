@@ -6,9 +6,10 @@ class/interface inheritance, and sub-resource accessor fields.
 
 from typing import Iterator
 from tree_sitter_languages import get_parser
-from app.extraction.base_extractor import BaseExtractor, CodeEntityDict
+from app.extraction.base_extractor import BaseExtractor, CodeEntityDict, extract_associated_types
 from app.extraction.internal_filters import is_internal_name, is_internal_path, has_internal_annotation
 
+LANGUAGE = 'java'
 
 # Directories/patterns to skip
 SKIP_PATTERNS = [
@@ -263,7 +264,8 @@ class JavaExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": instantiated,
+                    # Accessor points directly to this clean class name
+                    "associatedType": [instantiated],
                 }
 
     def _extract_class_fields(
@@ -349,7 +351,8 @@ class JavaExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": assoc_type,
+                    # Extract named types from the raw field type string
+                    "associatedType": extract_associated_types(field_type, LANGUAGE),
                 }
 
     def _extract_class_members(
@@ -358,63 +361,65 @@ class JavaExtractor(BaseExtractor):
         """Extract public methods from a class body.
 
         Overload handling: Java supports method overloading where multiple methods share
-        the same name but differ in parameters. All overloaded variants have full bodies.
-        We pre-scan for duplicate method names and mark all methods with that name as
-        isOverloaded=True.
+        the same name but differ in parameters. We pick the LAST declaration (Java
+        convention: most-specific/most-params variant last) and accumulate return type
+        tokens from ALL overloads into that single entity's associatedType.
         """
         body = class_node.child_by_field_name("body")
         if not body:
             return
 
-        # Pre-scan: count occurrences of each public method name to detect overloads
-        method_name_counts: dict[str, int] = {}
+        # Group valid public method declarations by name.
+        # Each group entry is a list of (member_node,) in source order.
+        method_groups: dict[str, list] = {}
         for member in body.children:
             if member.type != "method_declaration":
                 continue
             if self._is_private_or_protected(member, source_bytes):
                 continue
             name_node = member.child_by_field_name("name")
-            if name_node:
-                name = self._get_node_text(name_node, source_bytes)
-                method_name_counts[name] = method_name_counts.get(name, 0) + 1
+            if not name_node:
+                continue
+            method_name = self._get_node_text(name_node, source_bytes)
+            if is_internal_name(method_name, language="java"):
+                continue
+            if self._has_internal_javadoc(member, source_bytes):
+                continue
+            method_groups.setdefault(method_name, []).append(member)
 
-        for member in body.children:
+        for method_name, members in method_groups.items():
+            is_overloaded = len(members) > 1
 
-            if member.type == "method_declaration":
-                # public ReturnType methodName(params) { ... }
-                if self._is_private_or_protected(member, source_bytes):
-                    continue
+            # Pick the last declaration in source order (Java convention: most params last)
+            concrete = members[-1]
 
-                name_node = member.child_by_field_name("name")
-                if not name_node:
-                    continue
-                method_name = self._get_node_text(name_node, source_bytes)
+            # Accumulate return type tokens from ALL overload variants (deduplicated)
+            seen_types: set[str] = set()
+            accumulated_types: list[str] = []
+            for m in members:
+                for t in extract_associated_types(self._extract_return_type(m, source_bytes), LANGUAGE):
+                    if t not in seen_types:
+                        seen_types.add(t)
+                        accumulated_types.append(t)
 
-                # Skip internal method names (e.g., _helper, processInternal)
-                if is_internal_name(method_name, language="java"):
-                    continue
-
-                # Skip methods with @internal/@hide Javadoc
-                if self._has_internal_javadoc(member, source_bytes):
-                    continue
-
-                yield {
-                    "name": method_name,
-                    "type": "method",
-                    "filePath": file_path,
-                    "lineStart": member.start_point[0] + 1,
-                    "lineEnd": member.end_point[0] + 1,
-                    "signature": self._extract_method_signature(member, source_bytes),
-                    "parentName": class_name,
-                    "isExported": True,
-                    "isSupportingType": False,
-                    # Mark as overloaded if multiple methods share this name in the class
-                    "isOverloaded": method_name_counts.get(method_name, 0) > 1,
-                    "parameters": self._extract_parameters(member, source_bytes),
-                    "inheritanceChain": [],
-                    "aliases": [],
-                    "associatedType": self._extract_return_type(member, source_bytes),
-                }
+            yield {
+                "name": method_name,
+                "type": "method",
+                "filePath": file_path,
+                "lineStart": concrete.start_point[0] + 1,
+                "lineEnd": concrete.end_point[0] + 1,
+                "signature": self._extract_method_signature(concrete, source_bytes),
+                "parentName": class_name,
+                "isExported": True,
+                "isSupportingType": False,
+                # Mark as overloaded if multiple methods share this name in the class
+                "isOverloaded": is_overloaded,
+                "parameters": self._extract_parameters(concrete, source_bytes),
+                "inheritanceChain": [],
+                "aliases": [],
+                # Accumulated from all overload variants; non-empty only for named return types
+                "associatedType": accumulated_types,
+            }
 
             # Note: constants (public static final) are no longer extracted
 
@@ -476,7 +481,8 @@ class JavaExtractor(BaseExtractor):
                 "parameters": [],
                 "inheritanceChain": heritage,
                 "aliases": [],
-                "associatedType": name,
+                # Self-referential: the class's own name is its associated type
+                "associatedType": [name],
             }
 
             # Extract public methods from the class
@@ -525,7 +531,8 @@ class JavaExtractor(BaseExtractor):
                 "parameters": [],
                 "inheritanceChain": heritage,
                 "aliases": [],
-                "associatedType": name,
+                # Self-referential: the interface's own name is its associated type
+                "associatedType": [name],
             }
 
             # Extract interface method signatures
@@ -549,7 +556,8 @@ class JavaExtractor(BaseExtractor):
                                 "parameters": self._extract_parameters(member, source_bytes),
                                 "inheritanceChain": [],
                                 "aliases": [],
-                                "associatedType": self._extract_return_type(member, source_bytes),
+                                # Extract named types from the raw return type string
+                                "associatedType": extract_associated_types(self._extract_return_type(member, source_bytes), LANGUAGE),
                             }
 
         elif node.type == "enum_declaration":
@@ -582,7 +590,8 @@ class JavaExtractor(BaseExtractor):
                 "parameters": [],
                 "inheritanceChain": [],
                 "aliases": [],
-                "associatedType": name,
+                # Self-referential: the enum's own name is its associated type
+                "associatedType": [name],
             }
 
             # Extract constant members from the enum body
@@ -615,5 +624,6 @@ class JavaExtractor(BaseExtractor):
                         "parameters": [],
                         "inheritanceChain": [],
                         "aliases": [],
-                        "associatedType": None,
+                        # Enum constants have no associated return type
+                        "associatedType": [],
                     }

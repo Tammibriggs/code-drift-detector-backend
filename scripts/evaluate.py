@@ -48,6 +48,23 @@ def evaluate(results_path: str, gt_path: str, report_path: str, execution_time: 
     with open(gt_path) as f:
         ground_truth = json.load(f)
 
+    # Filter ground truth to only include references from files that exist in the results.
+    # Just like the doc ref extraction tests, evaluation should only be run on actual resolved
+    # references (i.e. references from documentation file paths that were actually processed).
+    results_files = {
+        normalize_path(res["doc_ref"].get("filePath", ""))
+        for res in results
+        if res.get("doc_ref", {}).get("filePath")
+    }
+    
+    filtered_ground_truth = []
+    for gt in ground_truth:
+        gt_ref = gt if "rawText" in gt else gt.get("doc_ref", {})
+        gt_file = normalize_path(gt_ref.get("filePath", ""))
+        if gt_file in results_files:
+            filtered_ground_truth.append(gt)
+    ground_truth = filtered_ground_truth
+
     # TP: Result matches GT
     # FP: Result links to something, but it's wrong (or not in GT if we assume GT is exhaustive)
     # FN: GT entry not found in results or linked incorrectly

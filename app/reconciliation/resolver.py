@@ -155,9 +155,13 @@ async def resolve_doc_references(
         section = ref.get("sectionHeading")
         first_segment = ref.get("firstSegment")
         code_block_language = ref.get("codeBlockLanguage")
+        page_languages = ref.get("pageLanguages") or []
         # pageURIs is now a list; pass the whole list for filtering
         package_uris = ref.get("packageURIs") or []
-        page_languages = ref.get("pageLanguages") or []
+        if not package_uris and ref.get("rootParentId"):
+            root_parent = doc_refs_by_id.get(ref["rootParentId"])
+            if root_parent:
+                package_uris = root_parent.get("packageURIs") or []
 
         if ref.get("isVariableResolved", False):
             results.append(_make_unresolved(raw_text, "Its a variable resovled refrerence"))

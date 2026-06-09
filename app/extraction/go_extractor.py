@@ -7,7 +7,7 @@ Go export rule: any identifier starting with an uppercase letter is public.
 
 from typing import Iterator
 from tree_sitter_languages import get_parser
-from app.extraction.base_extractor import BaseExtractor, CodeEntityDict
+from app.extraction.base_extractor import BaseExtractor, CodeEntityDict, extract_associated_types
 from app.extraction.internal_filters import is_internal_name, is_internal_path
 
 
@@ -223,7 +223,8 @@ class GoExtractor(BaseExtractor):
                         "isSupportingType": False,
                         "parameters": [],
                         "inheritanceChain": [],
-                        "associatedType": type_base,
+                        # Accessor points directly to this clean PascalCase struct name
+                        "associatedType": [type_base],
                     }
 
     def _extract_struct_fields(
@@ -301,7 +302,8 @@ class GoExtractor(BaseExtractor):
                         "parameters": [],
                         "inheritanceChain": [],
                         "aliases": [],
-                        "associatedType": assoc_type,
+                        # Extract named types from the raw field type string
+                        "associatedType": extract_associated_types(field_type),
                     }
 
     def _collect_import_map(self, root, source_bytes: bytes) -> dict[str, str]:
@@ -385,7 +387,8 @@ class GoExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": self._extract_return_type(child, source_bytes),
+                    # Extract named types from the raw return type string
+                    "associatedType": extract_associated_types(self._extract_return_type(child, source_bytes)),
                 }
 
             elif child.type == "method_declaration":
@@ -414,7 +417,8 @@ class GoExtractor(BaseExtractor):
                     "parameters": self._extract_parameters(child, source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": self._extract_return_type(child, source_bytes),
+                    # Extract named types from the raw return type string
+                    "associatedType": extract_associated_types(self._extract_return_type(child, source_bytes)),
                 }
 
             elif child.type == "type_declaration":
@@ -452,7 +456,8 @@ class GoExtractor(BaseExtractor):
                             "parameters": [],
                             "inheritanceChain": heritage,
                             "aliases": [],
-                            "associatedType": name,
+                            # Self-referential: the struct's own name is its associated type
+                            "associatedType": [name],
                         }
 
                         # Extract sub-resource accessor fields and collect names
@@ -493,7 +498,8 @@ class GoExtractor(BaseExtractor):
                             "parameters": [],
                             "inheritanceChain": embedded,
                             "aliases": [],
-                            "associatedType": name,
+                            # Self-referential: the interface's own name is its associated type
+                            "associatedType": [name],
                         }
 
                         # Extract method signatures from the interface body
@@ -518,7 +524,8 @@ class GoExtractor(BaseExtractor):
                                     "parameters": self._extract_parameters(iface_child, source_bytes),
                                     "inheritanceChain": [],
                                     "aliases": [],
-                                    "associatedType": self._extract_return_type(iface_child, source_bytes),
+                                    # Extract named types from the raw return type string
+                                    "associatedType": extract_associated_types(self._extract_return_type(iface_child, source_bytes)),
                                 }
                     else:
                         # Type alias (e.g., `type UserID string` or `type User = pkg.User`)
@@ -536,7 +543,8 @@ class GoExtractor(BaseExtractor):
                             "parameters": [],
                             "inheritanceChain": [],
                             "aliases": [],
-                            "associatedType": name,
+                            # Self-referential: the type alias' own name is its associated type
+                            "associatedType": [name],
                         }
 
                         if type_node.type == "type_identifier" and name != original_type:

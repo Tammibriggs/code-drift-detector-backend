@@ -6,9 +6,11 @@ parameters, class inheritance, and sub-resource accessor fields.
 
 from typing import Iterator
 from tree_sitter_languages import get_parser
-from app.extraction.base_extractor import BaseExtractor, CodeEntityDict
+from app.extraction.base_extractor import BaseExtractor, CodeEntityDict, extract_associated_types
 from app.extraction.internal_filters import is_internal_name, is_internal_path, has_internal_annotation
+import re
 
+LANGUAGE = 'python'
 
 # File extensions this extractor handles
 PY_EXTENSIONS = {".py"}
@@ -191,22 +193,27 @@ class PythonExtractor(BaseExtractor):
         return parameters
 
     def _extract_class_heritage(self, class_node, source_bytes: bytes) -> list[str]:
-        """
-        Extract inheritance chain from a class definition.
-        Handles class Foo(Base, Mixin) syntax.
-        Returns list of parent class names.
-        """
         superclass_node = class_node.child_by_field_name("superclasses")
         if not superclass_node:
             return []
 
         heritage = []
         for child in superclass_node.children:
-            if child.type in ("identifier", "attribute"):
-                name = self._get_node_text(child, source_bytes)
-                # Skip known non-inheritable base classes
-                if name not in ("object", "ABC", "metaclass"):
+            node = child
+
+            # Unwrap generic subscripts: Pregel[StateT, ...] → Pregel
+            if node.type == "subscript":
+                value_node = node.child_by_field_name("value")
+                if value_node:
+                    node = value_node
+                else:
+                    continue
+
+            if node.type in ("identifier", "attribute"):
+                name = self._get_node_text(node, source_bytes)
+                if name not in ("object", "ABC", "metaclass", "Generic"):
                     heritage.append(name)
+
         return heritage
 
     def _extract_class_accessors(
@@ -282,7 +289,8 @@ class PythonExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": [],
                     "inheritanceChain": [],
-                    "associatedType": type_name,
+                    # Accessor points directly to this clean class name
+                    "associatedType": extract_associated_types(type_name, LANGUAGE),
                 }
 
         # Pass 2: Find the __init__ method and process assignments
@@ -372,7 +380,8 @@ class PythonExtractor(BaseExtractor):
                     "isSupportingType": False,
                     "parameters": [],
                     "inheritanceChain": [],
-                    "associatedType": base_name,
+                    # Accessor points directly to this clean class name
+                    "associatedType": [base_name],
                 }
 
     def _resolve_method_return_class(
@@ -423,13 +432,18 @@ class PythonExtractor(BaseExtractor):
                 return True
         return False
 
-    def _collect_overloaded_names_from_body(self, body_node, source_bytes: bytes) -> set[str]:
+    def _collect_overloaded_names_from_body(
+        self, body_node, source_bytes: bytes
+    ) -> tuple[set[str], dict[str, list[str]]]:
         """
-        Scan a class body and return the set of method names that have at least one
-        @overload-decorated sibling definition (i.e., are overloaded).
-        This is used to mark the concrete implementation as isOverloaded=True.
+        Scan a class body and return:
+        - The set of method names that have at least one @overload-decorated stub.
+        - A dict mapping each overloaded name to accumulated associatedType tokens
+          from all its @overload stubs (used to enrich the concrete implementation).
         """
         overloaded: set[str] = set()
+        # name -> accumulated list of associated type tokens from stubs
+        stub_types: dict[str, list[str]] = {}
         for child in body_node.children:
             # @overload stubs appear as decorated_definition nodes
             if child.type == "decorated_definition":
@@ -441,8 +455,18 @@ class PythonExtractor(BaseExtractor):
                 if func_def and self._is_overload_decorator(func_def, source_bytes):
                     name_node = func_def.child_by_field_name("name")
                     if name_node:
-                        overloaded.add(self._get_node_text(name_node, source_bytes))
-        return overloaded
+                        stub_name = self._get_node_text(name_node, source_bytes)
+                        overloaded.add(stub_name)
+                        # Accumulate return type tokens from this stub
+                        stub_return = self._extract_return_type(func_def, source_bytes)
+                        existing = stub_types.get(stub_name, [])
+                        seen_in_existing = set(existing)
+                        for t in extract_associated_types(stub_return, LANGUAGE):
+                            if t not in seen_in_existing:
+                                existing.append(t)
+                                seen_in_existing.add(t)
+                        stub_types[stub_name] = existing
+        return overloaded, stub_types
 
     def _is_dataclass_or_protocol(self, node, source_bytes: bytes) -> bool:
         """Check if a class uses @dataclass decorator or inherits from Protocol/TypedDict/Enum."""
@@ -516,7 +540,8 @@ class PythonExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": None,
+                    # Enum constants have no associated return type
+                    "associatedType": [],
                 }
 
     def _extract_class_fields(
@@ -572,7 +597,8 @@ class PythonExtractor(BaseExtractor):
                             "parameters": [],
                             "inheritanceChain": [],
                             "aliases": [],
-                            "associatedType": assoc_type,
+                            # Extract named types from the raw field type annotation
+                            "associatedType": extract_associated_types(type_text, LANGUAGE),
                         }
 
             elif child.type == "annotated_assignment":
@@ -604,7 +630,8 @@ class PythonExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": assoc_type,
+                    # Extract named types from the raw field type annotation
+                    "associatedType": extract_associated_types(type_text, LANGUAGE),
                 }
 
         # Pass 2: __init__ self.x = value assignments (including untyped)
@@ -652,7 +679,8 @@ class PythonExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": None,
+                    # Untyped __init__ assignment — no type info available
+                    "associatedType": [],
                 }
 
     def _extract_class_methods(
@@ -668,8 +696,9 @@ class PythonExtractor(BaseExtractor):
         if not body:
             return
 
-        # Pre-scan: collect method names that have @overload stubs in this class body
-        overloaded_names = self._collect_overloaded_names_from_body(body, source_bytes)
+        # Pre-scan: collect method names that have @overload stubs in this class body,
+        # and accumulate their return type tokens for merging into the concrete impl.
+        overloaded_names, overload_stub_types = self._collect_overloaded_names_from_body(body, source_bytes)
 
         for child in body.children:
             if child.type == "decorated_definition":
@@ -704,6 +733,16 @@ class PythonExtractor(BaseExtractor):
             if self._has_internal_docstring(child, source_bytes):
                 continue
 
+            # Merge stub types (more specific) with impl return type, deduplicating
+            impl_types = extract_associated_types(self._extract_return_type(child, source_bytes), LANGUAGE)
+            stub_types = overload_stub_types.get(method_name, [])
+            seen_merged: set[str] = set(stub_types)
+            merged_types = list(stub_types)
+            for t in impl_types:
+                if t not in seen_merged:
+                    merged_types.append(t)
+                    seen_merged.add(t)
+
             yield {
                 "name": method_name,
                 "type": "method",
@@ -718,7 +757,8 @@ class PythonExtractor(BaseExtractor):
                 "isOverloaded": method_name in overloaded_names,
                 "parameters": self._extract_parameters(child, source_bytes),
                 "inheritanceChain": [],
-                "associatedType": self._extract_return_type(child, source_bytes),
+                # Stub types first (more typed), then impl type; deduplicated
+                "associatedType": merged_types,
             }
 
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
@@ -729,7 +769,12 @@ class PythonExtractor(BaseExtractor):
         Overload handling: @overload-decorated stubs are skipped entirely. The concrete
         implementation following the stubs is extracted and tagged isOverloaded=True.
         """
-        tree = self._parser.parse(source_bytes)
+        
+        # 1. FIX: Replace trailing commas before closing brackets/parentheses with a space.
+        # This fixes tree-sitter parsing without altering byte offsets or line numbers.
+        safe_source_bytes = re.sub(b',(\\s*[\\]\\)])', b' \\1', source_bytes)
+
+        tree = self._parser.parse(safe_source_bytes)
         root = tree.root_node
 
         # Check if this is an __init__.py — all top-level defs are "exported"
@@ -746,20 +791,26 @@ class PythonExtractor(BaseExtractor):
         all_exports: set[str] | None = None
         # Top-level function names that have @overload stubs (real impl is overloaded)
         top_level_overloaded: set[str] = set()
+        # name -> accumulated associated type tokens from @overload stubs
+        top_level_overload_types: dict[str, list[str]] = {}
         # Maps local name -> source module for imports (used for reexport detection in __init__.py)
         # e.g. `from langchain_core.messages import AIMessage` -> import_sources["AIMessage"] = "langchain_core.messages"
         import_sources: dict[str, str] = {}
 
         for child in root.children:
+            # 2. FIX: Gracefully skip any malformed root-level nodes
+            if child.type == "ERROR":
+                continue
+
             if child.type == "expression_statement":
                 for sub in child.children:
                     if sub.type == "assignment":
                         left = sub.child_by_field_name("left")
                         right = sub.child_by_field_name("right")
-                        if left and self._get_node_text(left, source_bytes) == "__all__":
+                        if left and self._get_node_text(left, safe_source_bytes) == "__all__":
                             if right:
                                 # Parse the list of exported names
-                                text = self._get_node_text(right, source_bytes)
+                                text = self._get_node_text(right, safe_source_bytes)
                                 # Extract names from list like ["foo", "bar"]
                                 all_exports = set()
                                 for name in text.replace("[", "").replace("]", "").split(","):
@@ -767,17 +818,27 @@ class PythonExtractor(BaseExtractor):
                                     if name:
                                         all_exports.add(name)
 
-            # Detect top-level @overload-decorated function stubs
+            # Detect top-level @overload-decorated function stubs and accumulate their return types
             elif child.type == "decorated_definition":
                 func_def = None
                 for sub in child.children:
                     if sub.type == "function_definition":
                         func_def = sub
                         break
-                if func_def and self._is_overload_decorator(func_def, source_bytes):
+                if func_def and self._is_overload_decorator(func_def, safe_source_bytes):
                     name_node = func_def.child_by_field_name("name")
                     if name_node:
-                        top_level_overloaded.add(self._get_node_text(name_node, source_bytes))
+                        stub_name = self._get_node_text(name_node, safe_source_bytes)
+                        top_level_overloaded.add(stub_name)
+                        # Accumulate return type tokens from this stub
+                        stub_return = self._extract_return_type(func_def, safe_source_bytes)
+                        existing = top_level_overload_types.get(stub_name, [])
+                        seen_in_existing = set(existing)
+                        for t in extract_associated_types(stub_return, LANGUAGE):
+                            if t not in seen_in_existing:
+                                existing.append(t)
+                                seen_in_existing.add(t)
+                        top_level_overload_types[stub_name] = existing
 
             # --- from X import Y [as Z] ---
             elif child.type == "import_from_statement":
@@ -787,7 +848,7 @@ class PythonExtractor(BaseExtractor):
                 for sub in child.children:
                     if sub.type in ("dotted_name", "relative_import"):
                         source_mod_node = sub
-                        source_mod = self._get_node_text(sub, source_bytes)
+                        source_mod = self._get_node_text(sub, safe_source_bytes)
                         break
 
                 for sub in child.children:
@@ -798,8 +859,8 @@ class PythonExtractor(BaseExtractor):
                         name_node = sub.child_by_field_name("name")
                         alias_node = sub.child_by_field_name("alias")
                         if name_node and alias_node:
-                            original = self._get_node_text(name_node, source_bytes)
-                            alias = self._get_node_text(alias_node, source_bytes)
+                            original = self._get_node_text(name_node, safe_source_bytes)
+                            alias = self._get_node_text(alias_node, safe_source_bytes)
                             # Track where the local alias came from
                             if source_mod:
                                 import_sources[alias] = source_mod
@@ -812,7 +873,7 @@ class PythonExtractor(BaseExtractor):
                                 })
                     elif sub.type in ("identifier", "dotted_name"):
                         # from X import Y (unaliased) — local name == imported name
-                        local_name = self._get_node_text(sub, source_bytes)
+                        local_name = self._get_node_text(sub, safe_source_bytes)
                         if local_name not in ("import", "from") and source_mod:
                             import_sources[local_name] = source_mod
 
@@ -840,8 +901,16 @@ class PythonExtractor(BaseExtractor):
                     "filePath": file_path,
                     "sourceModule": source_mod,
                 })
+            # if file_path == 'langchain-py/libs/langchain_v1/langchain/tools/__init__.py':
+            #     from rich import print
+            #     print(alias_records)
+
 
         for child in root.children:
+            
+            # 3. FIX: Secondary guard during main scan
+            if child.type == "ERROR":
+                continue
 
             # --- Z = Y (top-level variable alias, bare identifier RHS) ---
             if child.type == "expression_statement":
@@ -854,9 +923,8 @@ class PythonExtractor(BaseExtractor):
                         # Only bare identifier on both sides (not __all__, not attribute access)
                         if left.type != "identifier" or right.type != "identifier":
                             continue
-                        alias_name = self._get_node_text(left, source_bytes)
-                        original_name = self._get_node_text(right, source_bytes)
-                        # Skip __all__ and internal names
+                        alias_name = self._get_node_text(left, safe_source_bytes)
+                        original_name = self._get_node_text(right, safe_source_bytes)
                         if alias_name.startswith("_") or alias_name == "__all__":
                             continue
                         if alias_name != original_name:
@@ -884,7 +952,7 @@ class PythonExtractor(BaseExtractor):
                         break
                 if func_def:
                     # Skip @overload stubs — only the concrete implementation is extracted
-                    if func_def.type == "function_definition" and self._is_overload_decorator(func_def, source_bytes):
+                    if func_def.type == "function_definition" and self._is_overload_decorator(func_def, safe_source_bytes):
                         continue
                     actual_node = func_def
 
@@ -892,7 +960,7 @@ class PythonExtractor(BaseExtractor):
                 name_node = actual_node.child_by_field_name("name")
                 if not name_node:
                     continue
-                name = self._get_node_text(name_node, source_bytes)
+                name = self._get_node_text(name_node, safe_source_bytes)
 
                 # Only skip names with a leading underscore (true private/internal).
                 # __all__ is intentionally NOT used as a hard filter — it only affects
@@ -901,12 +969,22 @@ class PythonExtractor(BaseExtractor):
                     continue
 
                 # Skip @internal/@private
-                if self._has_internal_docstring(actual_node, source_bytes):
+                if self._has_internal_docstring(actual_node, safe_source_bytes):
                     continue
 
                 # isExported=True if no __all__ defined (whole module is public) or
                 # if name is explicitly listed in __all__.
                 is_exported = all_exports is None or name in all_exports
+
+                # Merge stub types (more specific) with impl return type, deduplicating
+                impl_types = extract_associated_types(self._extract_return_type(actual_node, safe_source_bytes), LANGUAGE)
+                stub_types = top_level_overload_types.get(name, [])
+                seen_merged: set[str] = set(stub_types)
+                merged_types = list(stub_types)
+                for t in impl_types:
+                    if t not in seen_merged:
+                        merged_types.append(t)
+                        seen_merged.add(t)
 
                 yield {
                     "name": name,
@@ -914,38 +992,38 @@ class PythonExtractor(BaseExtractor):
                     "filePath": file_path,
                     "lineStart": actual_node.start_point[0] + 1,
                     "lineEnd": actual_node.end_point[0] + 1,
-                    "signature": self._extract_function_signature(actual_node, source_bytes),
+                    "signature": self._extract_function_signature(actual_node, safe_source_bytes),
                     "parentName": None,
                     "isExported": is_exported,
                     "isSupportingType": False,
                     # Mark as overloaded if @overload stubs exist for this top-level function
                     "isOverloaded": name in top_level_overloaded,
-                    "parameters": self._extract_parameters(actual_node, source_bytes),
+                    "parameters": self._extract_parameters(actual_node, safe_source_bytes),
                     "inheritanceChain": [],
                     "aliases": [],
-                    "associatedType": self._extract_return_type(actual_node, source_bytes),
+                    # Stub types first (more typed), then impl return type; deduplicated
+                    "associatedType": merged_types,
                 }
 
             elif actual_node.type == "class_definition":
                 name_node = actual_node.child_by_field_name("name")
                 if not name_node:
                     continue
-                name = self._get_node_text(name_node, source_bytes)
+                name = self._get_node_text(name_node, safe_source_bytes)
 
                 # Only skip names with a leading underscore (true private/internal).
                 # __all__ is intentionally NOT used as a hard filter here either.
                 if not self._is_public_name(name):
                     continue
 
-                if self._has_internal_docstring(actual_node, source_bytes):
+                if self._has_internal_docstring(actual_node, safe_source_bytes):
                     continue
 
                 # Determine if this class is a supporting type entity
-                is_supporting = self._is_dataclass_or_protocol(actual_node, source_bytes)
+                is_supporting = self._is_dataclass_or_protocol(actual_node, safe_source_bytes)
 
                 # Extract class inheritance chain
-                heritage = self._extract_class_heritage(actual_node, source_bytes)
-
+                heritage = self._extract_class_heritage(actual_node, safe_source_bytes)
                 # isExported=True if no __all__ defined or name is explicitly listed
                 is_exported = all_exports is None or name in all_exports
 
@@ -962,21 +1040,22 @@ class PythonExtractor(BaseExtractor):
                     "parameters": [],
                     "inheritanceChain": heritage,
                     "aliases": [],
-                    "associatedType": name,
+                    # Self-referential: the class's own name is its associated type
+                    "associatedType": [name],
                 }
 
                 # Extract public methods from the class
                 for method_entity in self._extract_class_methods(
-                    actual_node, name, file_path, source_bytes
+                    actual_node, name, file_path, safe_source_bytes
                 ):
                     method_entity["aliases"] = []
                     yield method_entity
 
                 # Extract enum constants if this is an Enum subclass
                 enum_const_names: set[str] = set()
-                if self._is_enum_class(actual_node, source_bytes):
+                if self._is_enum_class(actual_node, safe_source_bytes):
                     for const_entity in self._extract_enum_constants(
-                        actual_node, name, file_path, source_bytes
+                        actual_node, name, file_path, safe_source_bytes
                     ):
                         const_entity["aliases"] = []
                         enum_const_names.add(const_entity["name"])
@@ -985,7 +1064,7 @@ class PythonExtractor(BaseExtractor):
                 # Extract sub-resource accessor fields and collect names
                 accessor_names: set[str] = set()
                 for accessor_entity in self._extract_class_accessors(
-                    actual_node, name, file_path, source_bytes
+                    actual_node, name, file_path, safe_source_bytes
                 ):
                     accessor_entity["aliases"] = []
                     accessor_names.add(accessor_entity["name"])
@@ -994,7 +1073,7 @@ class PythonExtractor(BaseExtractor):
                 # Extract remaining public fields as properties
                 skip_names = accessor_names | enum_const_names
                 for field_entity in self._extract_class_fields(
-                    actual_node, name, file_path, source_bytes, skip_names=skip_names
+                    actual_node, name, file_path, safe_source_bytes, skip_names=skip_names
                 ):
                     field_entity["aliases"] = []
                     yield field_entity

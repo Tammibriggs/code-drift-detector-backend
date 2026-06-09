@@ -133,7 +133,7 @@ def _is_noise_term(term: str) -> bool:
     if lower in NOISE_TERMS: return True
     if FILE_PATH_RE.match(term): return True
     if VERSION_RE.match(term): return True
-    if len(term.strip()) < MIN_TERM_LENGTH: return True
+    # if len(term.strip()) < MIN_TERM_LENGTH: return True
     if term.strip().replace(".", "").replace("-", "").isdigit(): return True
     if _is_cli_like(term): return True
     return False
@@ -310,7 +310,8 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
 
     # Filter out pure noise parts, but don't mark seen for individual string splits unless they're alone
     for i, part in enumerate(parts):
-        
+        if not part or _is_noise_term(part): 
+            continue
             
         is_last = (i == len(parts) - 1)
         term_id = uuid.uuid4().hex
@@ -350,8 +351,6 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             "isVariableResolved": False,
         }
         parent_id = term_id
-        if not part or _is_noise_term(part): 
-            continue
         refs.append(ref)
 
 
@@ -1392,6 +1391,59 @@ def _in_skip_zone(offset: int, skip_zones: List[Tuple[int, int]]) -> bool:
     return False
 
 
+def _build_language_zones(content: str) -> List[Tuple[int, int, str]]:
+    """
+    Scan for ::: language containers (e.g. :::python, :::js) and return a list
+    of tuples (start_char_offset, end_char_offset, display_language).
+    
+    This function parses the document line by line, keeping track of character
+    offsets, and detects ranges where a specific programming language container
+    is active.
+    """
+    zones = []
+    lines = content.splitlines(keepends=True)
+    current_lang = None
+    zone_start = None
+    current_offset = 0
+
+    for line in lines:
+        line_len = len(line)
+        stripped = line.strip()
+        if stripped == ":::":
+            if current_lang is not None:
+                # End the current active language zone
+                zones.append((zone_start, current_offset, current_lang))
+                current_lang = None
+                zone_start = None
+        elif stripped.startswith(":::"):
+            tag = stripped[3:].strip()
+            if tag:
+                # Flat nesting model: if a new container starts without closing the previous,
+                # close the previous zone at this boundary first.
+                if current_lang is not None:
+                    zones.append((zone_start, current_offset, current_lang))
+                
+                lang_lower = tag.lower()
+                lang_canonical = FRAMEWORK_MAPPING.get(lang_lower, lang_lower)
+                display_lang = LANGUAGE_MAPPING.get(lang_canonical, lang_canonical)
+                if display_lang in ("typescript", "javascript"):
+                    display_lang = "typescript"
+                
+                # Check if this resolved language/framework is supported
+                if display_lang in SUPPORTED_LANGUAGES or lang_lower in SUPPORTED_LANGUAGES:
+                    current_lang = display_lang or lang_lower
+                    zone_start = current_offset + line_len
+                else:
+                    current_lang = None
+                    zone_start = None
+        current_offset += line_len
+
+    if current_lang is not None:
+        zones.append((zone_start, len(content), current_lang))
+
+    return zones
+
+
 def extract_doc_references(content: str) -> Iterator[DocRefDict]:
     """
     Extract code-like terms from markdown documentation.
@@ -1404,6 +1456,9 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
     # Pre-scan to identify skip zones (after unsupported code blocks)
     skip_zones = _build_skip_zones(content)
 
+    # Pre-scan to identify language zones (inside ::: containers)
+    language_zones = _build_language_zones(content)
+
     # 1. Fenced code blocks — only extract from supported languages
     for match in FENCED_BLOCK_RE.finditer(content):
         tokens = [t.lower() for t in (match.group(1) or "").split()]
@@ -1412,8 +1467,8 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         section_heading = _find_current_heading(content, match.start())
         surrounding = _get_surrounding_text(content, match.start(), match.end())
 
-        # Skip unsupported language code blocks
-        if tokens and not any(t in SUPPORTED_LANGUAGES for t in tokens):
+        # Skip code blocks with no tag or those not containing any supported languages
+        if not tokens or not any(t in SUPPORTED_LANGUAGES for t in tokens):
             continue
 
         # Find the first supported token as our language
@@ -1469,14 +1524,25 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         section_heading = _find_current_heading(content, offset)
         surrounding = _get_surrounding_text(content, offset, match.end())
 
+        # Determine if this inline reference falls within a detected language zone
+        ref_lang = None
+        for start, end, lang in language_zones:
+            if start <= offset < end:
+                ref_lang = lang
+                break
+
         # General code term — use chain splitter
         for ref in _emit_term_chain(term, line, section_heading, surrounding, "inline_code", seen_terms):
+            if ref_lang:
+                ref["codeBlockLanguage"] = ref_lang
             all_refs.append(ref)
 
         # For inline callables, also emit refs for their arguments.
         # e.g. `toThreadMessages(stream.messages)` → also emit stream + messages.
         if "(" in term:
             for ref in _extract_inline_call_args(term, line, section_heading, surrounding, seen_terms):
+                if ref_lang:
+                    ref["codeBlockLanguage"] = ref_lang
                 all_refs.append(ref)
 
 
