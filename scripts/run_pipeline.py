@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import List, Dict, Any
 from collections import Counter
+import copy
 
 
 # Add project root to sys.path to allow running from scripts/ directory
@@ -28,7 +29,7 @@ from app.doc_extraction.post_processing import refine_context_references
 from app.doc_extraction.post_processing import resolve_cross_page_variables
 from app.doc_extraction.post_processing import resolve_inline_package_uris, reverse_no_package_type_labels
 from app.doc_extraction.post_processing import extract_page_languages
-from app.doc_extraction.post_processing import filter_external_package_references
+from app.doc_extraction.post_processing import prune_ungrounded_references, resolve_parameter_parents_with_llm
 from app.extraction.post_processing import process_aliases_and_reexports
 from scripts.evaluate import evaluate as run_evaluation
 from app.doc_extraction.builtin_filter import filter_builtin_references
@@ -141,6 +142,12 @@ async def main():
     parser.add_argument("--gt", default="langchain_ground_truth.json", help="Path to ground truth JSON file for evaluation")
     parser.add_argument("--eval-report", default="evaluation_report.log", help="Path to evaluation report file")
     parser.add_argument("--language", help="Override primary language for stdlib filtering")
+    parser.add_argument("--skip-llm", action="store_true", help="Skip LLM parameter resolution")
+    parser.add_argument(
+        "--reuse-refs",
+        action="store_true",
+        help="Reuse extracted_doc_refs.json if it exists instead of re-extracting doc refs"
+    )
     
     args = parser.parse_args()
     
@@ -166,66 +173,91 @@ async def main():
             if lang:
                 languages.add(lang)
 
-    print(f"\nStep 2: Extracting doc references from {docs_path}...")
-    doc_refs = extract_doc_refs(docs_path)
-    print(f"Extracted {len(doc_refs)} doc references.")
+    doc_refs_file = Path("extracted_doc_refs.json")
+
+    if args.reuse_refs and doc_refs_file.exists():
+        print(f"\nStep 2: Loading doc references from {doc_refs_file}...")
+
+        with open(doc_refs_file, "r", encoding="utf-8") as f:
+            doc_refs = json.load(f)
+
+        if not doc_refs:
+            print("No doc references found. Exiting.")
+            return
+            
+        print(f"Loaded {len(doc_refs)} doc references.")
+
+    else:
+        print(f"\nStep 2: Extracting doc references from {docs_path}...")
+        doc_refs = extract_doc_refs(docs_path)
+        print(f"Extracted {len(doc_refs)} doc references.")
     
-    if not doc_refs:
-        print("No doc references found. Exiting.")
-        return
+        if not doc_refs:
+            print("No doc references found. Exiting.")
+            return
 
-    # ============================================================
-    # Step 3: Cross-page Variable Resolution Pass
-    # ============================================================
-    print("\nStep 3: Performing cross-page variable resolution...")
-    
-    resolved_count = resolve_cross_page_variables(doc_refs)
+        # ============================================================
+        # Step 3: Cross-page Variable Resolution Pass
+        # ============================================================
+        print("\nStep 3: Performing cross-page variable resolution...")
+        
+        resolved_count = resolve_cross_page_variables(doc_refs)
 
-    if resolved_count > 0:
-        print(f"  Resolved {resolved_count} cross-page variables.")
+        if resolved_count > 0:
+            print(f"  Resolved {resolved_count} cross-page variables.")
 
-    # ============================================================
-    # Step 3.5: Extract Page Languages
-    # ============================================================
-    print("\nStep 3.6: Extracting page languages...")
-    page_langs = extract_page_languages(doc_refs)
-    print(f"  Extracted languages for {len(page_langs)} pages.")
+        # ============================================================
+        # Step 3.5: Extract Page Languages
+        # ============================================================
+        print("\nStep 3.6: Extracting page languages...")
+        page_langs = extract_page_languages(doc_refs)
+        print(f"  Extracted languages for {len(page_langs)} pages.")
 
-    # ==================== Built-in Filter Pass ====================
-    # Remove language/framework built-ins (e.g. `computed`, `$derived`, `find`) after
-    # variable resolution and page langauge extraction to for broader filtering.
-    doc_refs = filter_builtin_references(doc_refs)
+        # ==================== Built-in Filter Pass ====================
+        # Remove language/framework built-ins (e.g. `computed`, `$derived`, `find`) after
+        # variable resolution and page langauge extraction to for broader filtering.
+        doc_refs = filter_builtin_references(doc_refs)
 
-    # ============================================================
-    # Step 3.6: Inline Package URI Enrichment
-    # ============================================================
-    print("\nStep 3.7: Resolving inline code package URIs...")
-    inline_enriched = resolve_inline_package_uris(doc_refs)
-    if inline_enriched > 0:
-        print(f"  Enriched {inline_enriched} inline references with packageURIs.")
+        # ============================================================
+        # Step 3.6: Inline Package URI Enrichment
+        # ============================================================
+        print("\nStep 3.7: Resolving inline code package URIs...")
+        inline_enriched = resolve_inline_package_uris(doc_refs)
+        if inline_enriched > 0:
+            print(f"  Enriched {inline_enriched} inline references with packageURIs.")
 
-    # ====================================================================
-    # Step 3.8 Reverse Function Parameters Type-like Refs without Package
-    # ====================================================================
-    reverse_no_package_type_labels(doc_refs, entities)
+        # ====================================================================
+        # Step 3.8 Reverse Function Parameters Type-like Refs without Package
+        # ====================================================================
+        reverse_no_package_type_labels(doc_refs, entities)
 
-    # ============================================================
-    # Step 3.9: External Package Filter
-    # ============================================================
-    print("\nStep 3.8: Filtering references by project package URIs...")
-    before_filter_count = len(doc_refs)
-    doc_refs = filter_external_package_references(doc_refs, entities)
-    after_filter_count = len(doc_refs)
-    if before_filter_count != after_filter_count:
-        print(f"  Filtered out {before_filter_count - after_filter_count} external package reference(s). Remaining: {after_filter_count}")
+        # ============================================================
+        # Step 3.9: Ungrounded references Filter
+        # ============================================================
+        print("\nStep 3.8: Filter references that can't be grounded to the project being documented...")
+        before_filter_count = len(doc_refs)
+        doc_refs = prune_ungrounded_references(doc_refs, entities)
+        after_filter_count = len(doc_refs)
+        if before_filter_count != after_filter_count:
+            print(f"  Filtered out {before_filter_count - after_filter_count} ungrounded reference(s). Remaining: {after_filter_count}")
 
 
-    # ============================================================
-    # Step 4: Context Refinement
-    # ============================================================
-    print("\nStep 3.5: Refining context references...")
-    refine_context_references(doc_refs)
-    print("  Context spheres deduplicated and normalized.")
+        # ============================================================
+        # Step 4: Context Refinement
+        # ============================================================
+        print("\nStep 3.9: Refining context references...")
+        refine_context_references(doc_refs)
+        print("  Context spheres deduplicated and normalized.")
+
+        # ============================================================
+        # Step 3.95: Resolving local parameter parents with LLM
+        # ============================================================
+        if not args.skip_llm:
+            print("\nStep 3.95: Resolving local parameter parents with LLM...")
+            resolved_params = await resolve_parameter_parents_with_llm(doc_refs)
+            if resolved_params > 0:
+                print(f"  Resolved {resolved_params} local parameter parent reference(s).")
+
 
     print(f"\nStep 4: Resolving references...")
     results = await resolve_doc_references(doc_refs, entities, languages=languages, use_llm_fallback=False)
@@ -300,11 +332,14 @@ async def main():
             ctx = c_ref["context"].copy()
             for key in ["immediate", "local", "global"]:
                 if key in ctx:
-                    ctx[key] = [(id_to_text.get(tid, tid), tid) for tid in ctx[key]]
+                    ctx[key] = [id_to_text.get(tid) for tid in ctx[key]]
             c_ref["context"] = ctx
             
         if "parent" in c_ref and c_ref["parent"]:
             c_ref["parent"] = id_to_text.get(c_ref["parent"], c_ref["parent"])
+        
+        # if "rootParentId" in c_ref and c_ref["rootParentId"]:
+        #     c_ref["rootParentId"] = id_to_text.get(c_ref["rootParentId"], c_ref["rootParentId"])
             
         if "surroundingText" in c_ref: del c_ref["surroundingText"]
         # if "context" in c_ref: del c_ref["context"]
@@ -313,9 +348,13 @@ async def main():
         #     del c_ref["_id"]
 
         clean_doc_refs.append(c_ref)
+    
+
         
     try:
         with open("extracted_doc_refs.json", "w") as f:
+            json.dump(doc_refs, f, indent=2)
+        with open("extracted_doc_refs_review.json", "w") as f:
             json.dump(clean_doc_refs, f, indent=2)
     except OSError:
         with open("/tmp/extracted_doc_refs.json", "w") as f:

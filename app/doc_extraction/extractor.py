@@ -126,6 +126,7 @@ DocRefDict = Dict[str, Any]
 #   packageURIs: List[str],
 #   isDestructured: bool,
 #   isVariableResolved: bool,
+#   typeAnnotation: Optional[str],
 #   callbackParamScope: Optional[Dict[str, Any]],
 #     # { "callName": str, "callbackName": Optional[str], "params": List[str] }
 #   functionParamScope: Optional[Dict[str, Any]],
@@ -351,7 +352,9 @@ def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], 
         "packageURIs": [uri] if (uri := imported_names.get(base_raw)) else [],
         "isDestructured": False,
         "isVariableResolved": False,
+        "typeAnnotation": None,
         "callbackParamScope": None,
+        "functionParamScope": None,
         "is_last": True,
     }
 
@@ -411,7 +414,9 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             "packageURIs": [uri] if (uri := imported_names.get(base_part)) else [],
             "isDestructured": False,
             "isVariableResolved": False,
+            "typeAnnotation": None,
             "callbackParamScope": None,
+            "functionParamScope": None,
             "is_last": is_last,
         }
         parent_id = term_id
@@ -1232,6 +1237,9 @@ def _apply_callback_param_labels(
     for ref in refs:
         first_seg = ref.get("firstSegment")
         raw_text = ref.get("rawText", "")
+
+        if ref.get('probableKind') != 'unknown':
+            continue
 
         # Only label the first-segment ref itself, not children.
         # For single-segment refs: firstSegment is None but rawText is the name.
@@ -2448,12 +2456,14 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
 
         forward_siblings = forward_chain_map.get(r["_id"], set())
 
-        local_tids = [tid for tid in local_map[sh] if tid != r["_id"] and _is_lang_fw_compatible(tid) and tid not in forward_siblings]
-        local_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
-        r["context"]["local"] = local_tids
+        ref_parent = id_to_ref.get(r.get('parent'), {})
+        if  ref_parent.get('probableKind') not in ('accessor', 'callable'):
+            local_tids = [tid for tid in local_map[sh] if tid != r["_id"] and _is_lang_fw_compatible(tid) and tid not in forward_siblings]
+            local_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
+            r["context"]["local"] = local_tids
 
-        global_tids = [tid for tid in global_ids if tid != r["_id"] and _is_lang_fw_compatible(tid) and tid not in forward_siblings]
-        global_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
-        r["context"]["global"] = global_tids
+            global_tids = [tid for tid in global_ids if tid != r["_id"] and _is_lang_fw_compatible(tid) and tid not in forward_siblings]
+            global_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
+            r["context"]["global"] = global_tids
 
         yield r

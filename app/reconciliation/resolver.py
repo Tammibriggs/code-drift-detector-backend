@@ -221,17 +221,56 @@ async def resolve_doc_references(
     # ====================================================================
     results: list[ResolvedLink] = []
 
+    def compute_depths(doc_refs, refs_by_id):
+        """Chain-depth (hops from root) for every ref. Iterative, memoized
+        across calls, and cycle-safe — mirrors the visited-set pattern used
+        elsewhere for descendant propagation."""
+        depth_by_id: dict[str, int] = {}
+
+        for ref in doc_refs:
+            rid = ref.get("_id")
+            if not rid or rid in depth_by_id:
+                continue
+
+            path = []
+            current_id = rid
+            while (
+                current_id is not None
+                and current_id not in depth_by_id
+                and current_id not in path
+            ):
+                path.append(current_id)
+                current_ref = refs_by_id.get(current_id)
+                parent_id = current_ref.get("parent") if current_ref else None
+                current_id = parent_id if parent_id in refs_by_id else None
+
+            # current_id is now either:
+            #   None             -> path[-1] has no parent, it's a true root
+            #   in depth_by_id   -> path[-1]'s parent already has a known depth
+            #   in path (cycle)  -> break the cycle, treat path[-1] as depth 0
+            if current_id is not None and current_id in depth_by_id:
+                base = depth_by_id[current_id] + 1
+            else:
+                base = 0
+
+            for offset, node_id in enumerate(reversed(path)):
+                depth_by_id[node_id] = base + offset
+
+        return depth_by_id
+
     def page_id(ref):
         return str(ref.get("filePath") or ref.get("docPageId") or "")
    
     def sort_refs(refs):
+        depth_by_id = compute_depths(refs, doc_refs_by_id)
+
         def page_id(ref):
             return str(ref.get("filePath") or ref.get("docPageId") or "")
 
         def sort_key(ref):
             has_package_uris = bool(ref.get("packageURIs"))
             probable_kind = ref.get("probableKind", "")
-            root_parent_id = ref.get("rootParentId") or ref.get('parent')
+            root_parent_id = ref.get("rootParentId") or ref.get("parent")
             extraction_index = ref.get("extractionIndex", float("inf"))
 
             if has_package_uris:
@@ -240,14 +279,12 @@ async def resolve_doc_references(
                 group = 1
             elif root_parent_id:
                 root_parent = doc_refs_by_id.get(root_parent_id)
-                if root_parent and root_parent.get("packageURIs"):
-                    group = 2
-                else:
-                    group = 3
+                group = 2 if root_parent and root_parent.get("packageURIs") else 3
             else:
                 group = 3
 
-            return (page_id(ref), group, extraction_index)
+            depth = depth_by_id.get(ref.get("_id"), 0)
+            return (page_id(ref), group, depth, extraction_index)
 
         return sorted(refs, key=sort_key)
 
@@ -292,13 +329,13 @@ async def resolve_doc_references(
                 and probable_kind == "unknown"
                 and extraction_source == "code_block"
             ) 
-            or 
-            (
-                ref.get("firstSegment")
-                and probable_kind == "type_like"
-                and ref.get('functionParamScope')
-                and extraction_source == "code_block"
-            ) 
+            # or 
+            # (
+            #     ref.get("firstSegment")
+            #     and probable_kind == "type_like"
+            #     and ref.get('functionParamScope')
+            #     and extraction_source == "code_block"
+            # ) 
             or  (
                 root_parent 
                 and root_parent.get("rawText") == root_parent.get("firstSegment")
@@ -374,9 +411,9 @@ async def resolve_doc_references(
         
         for e in final_entities:
             e.setdefault('candidatePackages', candidate_packages)
-        # if raw_text.split("(")[0].strip() == 'compile' and ref.get('lineStart') == 729:
-        #     print(raw_text, winners, resolved_ref_assoc_types, '\n', cid_to_context_entities[ref.get('_id')], '\n', final_entities)
-        #     # count += 1
+        if raw_text.split("(")[0].strip() == 'compile' and ref.get('lineStart') == 729:
+            print(raw_text, winners, resolved_ref_assoc_types, '\n', cid_to_context_entities[ref.get('_id')], '\n', final_entities)
+            # count += 1
         cid_to_context_entities[ref.get('_id')] = final_entities
 
 

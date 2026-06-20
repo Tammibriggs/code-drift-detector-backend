@@ -2,6 +2,14 @@ from pathlib import Path
 import json
 import argparse
 import shutil
+import sys
+
+# Add project root to sys.path to allow running from scripts/ directory
+project_root = str(Path(__file__).resolve().parent.parent)
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+
+from app.constants import PACKAGE_FILES
 
 def extract_code_files_from_truth():
     script_dir = Path(__file__).parent
@@ -46,6 +54,32 @@ def extract_code_files_from_truth():
         shutil.copy2(src, dst)
         print(f"  [COPY] {src} -> {dst}")
         copied += 1
+
+    # --- New: copy package/init files from every relevant directory ---
+    # Collect all unique ancestor dirs of copied files (relative to source_root)
+    relevant_dirs = set()
+    for rel_path in unique_paths:
+        path = Path(rel_path)
+        # Include the file's own directory and every parent up to source_root
+        for parent in [path.parent, *path.parents]:
+            if str(parent) in (".", ""):
+                break
+            relevant_dirs.add(parent)
+
+    print(f"\nScanning {len(relevant_dirs)} directories for package/init files...")
+
+    for rel_dir in sorted(relevant_dirs):
+        for filename in PACKAGE_FILES:
+            src = source_root / rel_dir / filename
+            dst = output_dir / rel_dir / filename
+
+            if not src.exists():
+                continue
+
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            print(f"  [COPY] {src} -> {dst}")
+            copied += 1
 
     print(f"\nDone. Copied: {copied}, Skipped: {skipped}")
 

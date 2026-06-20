@@ -312,6 +312,11 @@ class TypeScriptExtractor(BaseExtractor):
                 for child in node.children:
                     if child.type not in ("(", ")"):
                         _collect(child)
+            elif node.type == "array_type":
+                # Unwrap: ThreadState<S>[] → recurse into ThreadState<S>
+                for child in node.children:
+                    if child.type not in ("[", "]"):
+                        _collect(child)
 
         _collect(value_node)
         return heritage

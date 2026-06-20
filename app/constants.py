@@ -60,3 +60,5 @@ SUPPORTED_LANGUAGES = {
     "ruby", "rb",
     "jsx", "tsx",
 } | set(FRAMEWORK_MAPPING.keys())
+
+CUSTOM_FRAMEWORK_EXTENSIONS = {'vue', 'svelte', 'astro', 'jsx', 'tsx'}

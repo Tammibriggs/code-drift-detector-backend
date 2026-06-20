@@ -159,9 +159,13 @@ def filter_by_context(
                             # if ref.get('rawText').split("(")[0].strip() == 'toolCalls' and ref.get('lineStart') == 27 and ref.get('filePath') == '/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx':
                             #     print("new:", set(matched))
                             break
-                        # if ref.get('rawText').split("(")[0].strip() == 'messages' and ref.get('lineStart') == 186:
+
+                        # if ref.get('rawText').split("(")[0].strip() in ('checkpoint') and ref.get('lineStart') == 169:
                         #         ctx_ref_name = doc_refs_by_id[cid].get('rawText').split("(")[0]
+                        #         # print(doc_refs_by_id[cid])
                         #         print("new:", entities, set(matched), similar_entity_packages, (cid, ctx_ref_name))
+                        context_entity_package_match = [m for m in matched if entity.get('candidatePackages') and m.package_uri in entity.get('candidatePackages')] # [might overfit]
+                        matched = context_entity_package_match if len(context_entity_package_match) else matched
                         return list(set(matched)),  "context_direct"
 
         # if ref.get('rawText').split("(")[0].strip() == 'toolCalls' and ref.get('lineStart') == 27 and ref.get('filePath') == '/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx':
@@ -186,9 +190,12 @@ def filter_by_context(
                         #     ctx_ref_name = doc_refs_by_id[cid].get('rawText').split("(")[0]
                         #     print("Messages:", entity, matched, (cid, ctx_ref_name))
                         ancestor_filter = True
+                        context_entity_package_match = [m for m in matched if entity.get('candidatePackages') and m.package_uri in entity.get('candidatePackages')] # [might overfit]
+                        matched = context_entity_package_match if len(context_entity_package_match) else matched
                         target_package_length = len(similar_entity_packages)
                         if len(set(matched)) < target_package_length:
                             break
+                        
                         return list(set(matched)), "context_ancestor"
 
         # 3. Context Hierarchy Filter (Descendants of the Class).
