@@ -77,6 +77,8 @@ NOISE_TERMS = {
     "e.g.", "i.e.", "etc.",
 }
 
+CHAIN_SKIP_PREFIXES = frozenset({"this", "self", "super"})
+
 # URL pattern for rejecting URL-like terms
 URL_LIKE_RE = re.compile(
     r"(https?://|www\.|.*\.com\b|.*\.org\b|.*\.io\b|.*\.net\b|.*\.dev\b|.*\.co\b)",
@@ -93,6 +95,17 @@ VALID_IDENTIFIER_RE = re.compile(
 
 FILE_PATH_RE = re.compile(r"^[\./].*\.\w{1,6}$")
 VERSION_RE = re.compile(r"^v?\d+\.\d+(\.\d+)?$")
+
+# Bracket-notation subscript: foo['bar'], foo["bar"], foo[`bar`]
+# Captured groups: (1) the key string content
+BRACKET_STRING_KEY_RE = re.compile(r"""\[(['"`])([a-zA-Z_$][a-zA-Z0-9_$]*)['"`]\]""")
+
+# Bracket-notation with non-identifier content: foo[0], foo[expr], foo[0:2]
+# Used to strip numeric/expression indices entirely.
+BRACKET_NON_IDENT_RE = re.compile(r"""\[[^\]]*\]""")
+
+# Svelte reactive prefix on any chain segment: $messages, $derived, $state, etc.
+SVELTE_REACTIVE_RE = re.compile(r'(?<!\w)\$(?=[a-zA-Z_])')
 
 # Dict representing a single extracted doc reference
 DocRefDict = Dict[str, Any]  
@@ -113,7 +126,45 @@ DocRefDict = Dict[str, Any]
 #   packageURIs: List[str],
 #   isDestructured: bool,
 #   isVariableResolved: bool,
+#   callbackParamScope: Optional[Dict[str, Any]],
+#     # { "callName": str, "callbackName": Optional[str], "params": List[str] }
+#   functionParamScope: Optional[Dict[str, Any]],
+#     # { "functionName": str, "params": List[str] }
 # }
+
+def _normalize_term(term: str) -> str:
+    """
+    Normalize a raw term string before chain splitting or validation.
+
+    Transformations (applied left-to-right, repeated until stable):
+      result['messages']        → result.messages
+      result["messages"]        → result.messages
+      result['messages'].content → result.messages.content
+      result[0]                 → result          (numeric index stripped)
+      result[expr]              → result          (non-identifier index stripped)
+      Strip Svelte reactive $ prefix    ($messages    → messages)
+
+    Only rewrites when the bracket key is a valid identifier; quoted numeric
+    strings (e.g. foo['0']) are treated as non-identifier and stripped.
+    """
+
+    # Step 1 & 2: bracket normalization (existing logic)
+    prev = None
+    current = term
+    while current != prev:
+        prev = current
+        # Replace ['key'], ["key"], [`key`] with .key
+        current = BRACKET_STRING_KEY_RE.sub(r'.\2', current)
+        # Strip remaining brackets (numeric indices, expressions)
+        current = BRACKET_NON_IDENT_RE.sub('', current)
+    # Clean up any leading dot that may result from stripping a leading bracket
+    current = current.lstrip('.')
+
+    # Step 3: strip $ from each segment independently so that
+    # $messages.find() → messages.find() but foo.$bar → foo.bar too
+    current = SVELTE_REACTIVE_RE.sub('', current)
+
+    return current
 
 def _get_surrounding_text(content: str, start_idx: int, end_idx: int) -> str:
     ctx_start = max(0, start_idx - SURROUNDING_TEXT_RADIUS)
@@ -153,7 +204,7 @@ def _is_valid_code_term(term: str) -> bool:
       - URLs: example.com, https://...
       - File paths, versions, etc.
     """
-    stripped = term.strip()
+    stripped = _normalize_term(term.strip())
     if not stripped:
         return False
 
@@ -266,10 +317,17 @@ def split_chain(text: str) -> List[str]:
         i += 1
     parts.append("".join(current))
     # Strip trailing `?` from each segment (leftover optional chain markers)
-    return [p.strip().rstrip("?") for p in parts if p.strip().rstrip("?")]
+    parts = [p.strip().rstrip("?") for p in parts if p.strip().rstrip("?")]
+
+    # ← ADD: strip leading this/self/super segments
+    while parts and parts[0].split('(')[0].strip() in CHAIN_SKIP_PREFIXES:
+        parts = parts[1:]
+
+    return parts
 
 def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None) -> Optional[DocRefDict]:
     if imported_names is None: imported_names = {}
+    raw_text = _normalize_term(raw_text) 
     if (raw_text, line_offset) in seen or _is_noise_term(raw_text):
         return None
     seen.add((raw_text, line_offset))
@@ -293,12 +351,16 @@ def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], 
         "packageURIs": [uri] if (uri := imported_names.get(base_raw)) else [],
         "isDestructured": False,
         "isVariableResolved": False,
+        "callbackParamScope": None,
+        "is_last": True,
     }
 
-def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None) -> List[DocRefDict]:
+def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None, dedup_key_offset: int = None,) -> List[DocRefDict]:
     """Splits a member access string into multiple terms forming a term list."""
     if imported_names is None: imported_names = {}
-    if (chain_text, line_offset) in seen:
+    chain_text = _normalize_term(chain_text)
+    dedup_key = dedup_key_offset if dedup_key_offset is not None else line_offset
+    if (chain_text, dedup_key) in seen:
         return []
     parts = split_chain(chain_text)
     refs = []
@@ -349,19 +411,22 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             "packageURIs": [uri] if (uri := imported_names.get(base_part)) else [],
             "isDestructured": False,
             "isVariableResolved": False,
+            "callbackParamScope": None,
+            "is_last": is_last,
         }
         parent_id = term_id
         refs.append(ref)
 
 
-    # Populate immediate context mutually, sorted by proximity
+    # Populate immediate context with only preceding chain refs (closest first).
+    # A ref cannot "know about" something that hasn't been resolved yet in the
+    # chain, so we only look backward: stream→[], messages→[stream], value→[messages, stream].
     for i, ref in enumerate(refs):
-        immediate_tids = [tid for tid in chain_ids if tid != ref["_id"]]
-        immediate_tids.sort(key=lambda tid: abs(chain_ids.index(tid) - i))
-        ref["context"]["immediate"] = immediate_tids
+        ref["context"]["immediate"] = [chain_ids[j] for j in range(i - 1, -1, -1)]
 
     # Mark the full chain text as seen to avoid duplicate entire chains
-    seen.add((chain_text, line_offset))
+    dedup_key = dedup_key_offset if dedup_key_offset is not None else line_offset
+    seen.add((chain_text, dedup_key))
     return refs
 
 
@@ -789,6 +854,433 @@ def _extract_vue_directives(
             ):
                 yield ref
 
+# ==================== Callback parameter scope collection ====================
+
+def _collect_call_scopes(root_node, source_bytes: bytes, language: str) -> List[Dict[str, Any]]:
+    """
+    Walk the AST to find all standalone function calls (not method calls) that
+    contain callback functions as arguments. For each callback, capture:
+    - callName: the outer function call name (e.g. "useStream", "tool")
+    - callbackName: the inner callback name if available (e.g. "onCreated", "Card"), or None for anonymous
+    - params: set of parameter names from the callback's formal parameters
+    - bodyStartByte / bodyEndByte: byte range of the callback body for spatial matching
+
+    Standalone = the call_expression's function node is an identifier, NOT a
+    member_expression (i.e. not a method call like stream.submit(...)).
+
+    Supports TypeScript/JavaScript (arrow_function, function, method_definition) 
+    and Python (lambda).
+    """
+    scopes: List[Dict[str, Any]] = []
+
+    def _node_text(node) -> str:
+        return source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
+
+    def _extract_type_base_name(type_node) -> Optional[str]:
+        """
+        Extract the base type name from a type annotation node.
+        Handles simple types (type_identifier) and generics (generic_type -> type_identifier).
+        Returns None for complex/unresolvable types (e.g. union types, typeof expressions).
+        """
+        if type_node is None:
+            return None
+        # Simple type: ': RunData' -> type_annotation -> type_identifier
+        if type_node.type == "type_identifier":
+            return _node_text(type_node)
+        # Simple identifier (Python type): ': dict' -> type -> identifier
+        if type_node.type == "identifier":
+            text = _node_text(type_node)
+            # Only use PascalCase types — skip builtins like 'dict', 'str', 'int'
+            return text if text and text[0].isupper() else None
+        # Generic type: ': ToolRuntime<typeof ...>' -> type_annotation -> generic_type -> type_identifier
+        if type_node.type == "generic_type":
+            for child in type_node.children:
+                if child.type == "type_identifier":
+                    return _node_text(child)
+        if type_node.type == "array_type":
+            for child in type_node.children:
+                if child.type == "type_identifier":
+                    return _node_text(child)
+        # TypeScript type_annotation wrapper: ': Type' -> type_annotation contains the actual type child
+        if type_node.type == "type_annotation":
+            for child in type_node.children:
+                if child.type in ("type_identifier", "generic_type", "array_type"):
+                    return _extract_type_base_name(child)
+        # Python type wrapper: contains an identifier child
+        if type_node.type == "type":
+            for child in type_node.children:
+                if child.type == "identifier":
+                    return _extract_type_base_name(child)
+        return None
+
+    def _extract_object_type_map(obj_type_node) -> Dict[str, Optional[str]]:
+        """
+        Build a {propName → TypeName} map from an inline object type annotation, e.g.:
+        { message: AIMessage; toolCalls: ToolCallWithResult[] }
+        Used to resolve types for destructured parameter properties.
+        """
+        result: Dict[str, Optional[str]] = {}
+        for child in obj_type_node.children:
+            if child.type == "property_signature":
+                prop_name = None
+                prop_type = None
+                for pc in child.children:
+                    if pc.type in ("property_identifier", "identifier") and prop_name is None:
+                        prop_name = _node_text(pc)
+                    elif pc.type == "type_annotation":
+                        prop_type = _extract_type_base_name(pc)
+                if prop_name is not None:
+                    result[prop_name] = prop_type
+        return result
+
+    def _extract_param_names(params_node, lang: str) -> Dict[str, Optional[str]]:
+        """
+        Extract all parameter identifier names from a formal_parameters or lambda_parameters node.
+        Returns a dict mapping parameter names to their type annotation base name (or None if untyped).
+        E.g. for `(input, config: ToolRuntime<typeof State>)` returns:
+            {"input": None, "config": "ToolRuntime"}
+        For destructured params with inline object types, e.g.:
+            ({ message, toolCalls }: { message: AIMessage; toolCalls: ToolCallWithResult[] })
+        returns:
+            {"message": "AIMessage", "toolCalls": "ToolCallWithResult"}
+        """
+        names: Dict[str, Optional[str]] = {}
+        if params_node is None:
+            return names
+        stack = [params_node]
+        while stack:
+            n = stack.pop()
+            # TypeScript/JS: required_parameter / optional_parameter with optional type annotation
+            if n.type in ("required_parameter", "optional_parameter"):
+                param_name = None
+                type_ann_node = None
+                pattern_node = None
+
+                # Collect children first — pattern appears before type_annotation in source
+                # order, so a single-pass approach would set types to None before seeing them.
+                for child in n.children:
+                    if child.type == "identifier" and param_name is None:
+                        param_name = _node_text(child)
+                    elif child.type == "type_annotation":
+                        type_ann_node = child
+                    elif child.type in ("object_pattern", "array_pattern"):
+                        pattern_node = child
+
+                if pattern_node is not None:
+                    # Destructured parameter: build a propName→TypeName map from the
+                    # inline object type annotation (if present), then match each
+                    # destructured identifier to its type.
+                    obj_type_map: Dict[str, Optional[str]] = {}
+                    if type_ann_node is not None:
+                        for tc in type_ann_node.children:
+                            if tc.type == "object_type":
+                                obj_type_map = _extract_object_type_map(tc)
+                                break
+
+                    sub_stack = [pattern_node]
+                    while sub_stack:
+                        sc = sub_stack.pop()
+                        if sc.type in ("shorthand_property_identifier_pattern",
+                                    "shorthand_property_identifier"):
+                            sid = _node_text(sc)
+                            names[sid] = obj_type_map.get(sid)  # None if absent or untyped
+                        else:
+                            for sc_child in reversed(sc.children):
+                                sub_stack.append(sc_child)
+                elif param_name:
+                    names[param_name] = (
+                        _extract_type_base_name(type_ann_node) if type_ann_node else None
+                    )
+                continue  # Don't recurse further — we've fully handled this node
+
+            # Standalone identifier directly under formal_parameters/lambda_parameters
+            # (e.g. Python lambda params, or JS params without type annotations)
+            elif n.type == "identifier" and n.parent and n.parent.type in (
+                "lambda_parameters", "formal_parameters", "parameters",
+            ):
+                names[_node_text(n)] = None
+
+            # TypeScript/JS: destructured parameter at top level (rare — usually inside required_parameter)
+            elif n.type in ("shorthand_property_identifier_pattern", "shorthand_property_identifier"):
+                names[_node_text(n)] = None
+
+            # Python typed_parameter: extract the parameter name and its type annotation
+            elif n.type == "typed_parameter":
+                param_name = None
+                type_name = None
+                for child in n.children:
+                    if child.type == "identifier" and param_name is None:
+                        param_name = _node_text(child)
+                    elif child.type == "type":
+                        type_name = _extract_type_base_name(child)
+                if param_name:
+                    names[param_name] = type_name
+                continue  # Don't recurse further into type annotations
+
+            else:
+                for child in reversed(n.children):
+                    stack.append(child)
+
+        return names
+
+
+    def _get_body_node(func_node):
+        """Get the body node of a function/arrow_function/lambda. Returns the body node and its byte range."""
+        # Arrow function / regular function: look for body field or statement_block/expression child
+        body = func_node.child_by_field_name("body")
+        if body:
+            return body
+        # Fallback: find statement_block or parenthesized_expression child
+        for child in func_node.children:
+            if child.type in ("statement_block", "parenthesized_expression", "expression_statement", "block"):
+                return child
+        # Lambda: the body is everything after the ':'
+        # For Python lambdas, the body is the expression after the colon
+        if func_node.type == "lambda":
+            # The body is the last non-punctuation child
+            for child in reversed(func_node.children):
+                if child.type not in ("lambda", "lambda_parameters", ":"):
+                    return child
+        return None
+
+    def _process_callback(func_like_node, call_name: str, callback_name: Optional[str], lang: str, kind: str = "callback"):
+        """Process a single callback function node and add its scope to the scopes list."""
+        # Find the parameter node
+        params_node = func_like_node.child_by_field_name("parameters")
+        if not params_node:
+            # Try lambda_parameters for Python lambdas
+            for child in func_like_node.children:
+                if child.type in ("formal_parameters", "lambda_parameters", "parameters"):
+                    params_node = child
+                    break
+
+        # Returns dict: {param_name: type_annotation_or_None}
+        param_names_with_types = _extract_param_names(params_node, lang)
+        if not param_names_with_types:
+            return
+
+        # Find the body node to determine byte range
+        body_node = _get_body_node(func_like_node)
+        if not body_node:
+            return
+
+        scopes.append({
+            "callName": call_name,
+            "callbackName": callback_name,
+            "params": param_names_with_types,  # dict: {name: type_or_None}
+            "bodyStartByte": body_node.start_byte,
+            "bodyEndByte": body_node.end_byte,
+            "kind": kind,  
+        })
+
+    def _scan_object_for_callbacks(obj_node, call_name: str, lang: str):
+        """
+        Scan an object literal for method_definitions and pairs whose values are
+        arrow_functions. These represent named callbacks within a function call.
+        Recurses into nested objects to handle patterns like:
+        defineRegistry(catalog, { components: { Card: (...) => ... } })
+        """
+        for child in obj_node.children:
+            # method_definition: onCreated(run) { ... }
+            if child.type == "method_definition":
+                name_node = child.child_by_field_name("name")
+                cb_name = _node_text(name_node) if name_node else None
+                _process_callback(child, call_name, cb_name, lang)
+
+            # pair: Card: ({ props }) => ... OR nested object
+            elif child.type == "pair":
+                key_node = child.child_by_field_name("key")
+                val_node = child.child_by_field_name("value")
+                if not val_node:
+                    continue
+                if val_node.type in ("arrow_function", "function"):
+                    cb_name = _node_text(key_node) if key_node else None
+                    _process_callback(val_node, call_name, cb_name, lang)
+                elif val_node.type == "object":
+                    # Recurse into nested objects (e.g. { components: { Card: ... } })
+                    _scan_object_for_callbacks(val_node, call_name, lang)
+
+    # Walk the entire AST looking for call expressions
+    stack = [root_node]
+    while stack:
+        node = stack.pop()
+
+        is_call = False
+        if language in ("typescript", "ts", "javascript", "js", "tsx", "jsx"):
+            is_call = node.type == "call_expression"
+        elif language in ("python", "py"):
+            is_call = node.type == "call"
+
+        if is_call:
+            func_node = node.child_by_field_name("function")
+            args_node = node.child_by_field_name("arguments")
+
+            # Only handle standalone function calls (identifier), NOT method calls (member_expression)
+            if func_node and func_node.type == "identifier" and args_node:
+                call_name = _node_text(func_node)
+
+                # Scan all children of the arguments node for callback patterns
+                for arg_child in args_node.children:
+                    # --- Pattern 1: Direct arrow_function or function argument ---
+                    # e.g. tool(async (input, config) => { ... })
+                    #      useCallback((message) => { ... })
+                    if arg_child.type in ("arrow_function", "function"):
+                        _process_callback(arg_child, call_name, None, language)
+
+                    # --- Pattern 2: Python lambda argument ---
+                    # e.g. some_function(lambda x, y: x.value + y.value)
+                    elif arg_child.type == "lambda":
+                        _process_callback(arg_child, call_name, None, language)
+
+                    # --- Pattern 3: Python keyword argument containing a lambda ---
+                    # e.g. some_function(callback=lambda data: data.process())
+                    elif arg_child.type == "keyword_argument":
+                        key_node = arg_child.child_by_field_name("name")
+                        val_node = arg_child.child_by_field_name("value")
+                        if val_node and val_node.type == "lambda":
+                            cb_name = _node_text(key_node) if key_node else None
+                            _process_callback(val_node, call_name, cb_name, language)
+
+                    # --- Pattern 4: Object argument containing method_definitions or arrow function pairs ---
+                    # e.g. useStream({ onCreated(run) { ... } })
+                    #      defineRegistry(catalog, { components: { Card: ({ props }) => ... } })
+                    elif arg_child.type == "object":
+                        _scan_object_for_callbacks(arg_child, call_name, language)
+
+        # Always recurse into children
+        for child in reversed(node.children):
+            stack.append(child)
+
+    seen_body_ranges: Set[Tuple[int, int]] = {
+        (s["bodyStartByte"], s["bodyEndByte"]) for s in scopes
+    }
+
+    if language in ("typescript", "ts", "javascript", "js", "tsx", "jsx"):
+        func_def_types = frozenset({
+            "function_declaration", "function",
+            "method_definition", "arrow_function",
+        })
+    elif language in ("python", "py"):
+        func_def_types = frozenset({"function_definition"})
+    else:
+        func_def_types = frozenset()
+
+    def_stack = [root_node]
+
+    while def_stack:
+        node = def_stack.pop()
+        if node.type in func_def_types:
+            body_node = _get_body_node(node)
+            if body_node:
+                body_range = (body_node.start_byte, body_node.end_byte)
+                if body_range not in seen_body_ranges:
+                    # Resolve the function's own name for labelling
+                    name_node = node.child_by_field_name("name")
+                    func_name: Optional[str] = (
+                        _node_text(name_node) if name_node else None
+                    )
+                    # Arrow functions assigned to variables: `const foo = (x: T) => ...`
+                    if func_name is None and node.type == "arrow_function":
+                        parent = node.parent
+                        if parent and parent.type == "variable_declarator":
+                            nn = parent.child_by_field_name("name")
+                            if nn:
+                                func_name = _node_text(nn)
+                    _process_callback(
+                        node,
+                        call_name=func_name or "<function>",
+                        callback_name=None,
+                        lang=language,
+                        kind="function_def",  
+                    )
+                    seen_body_ranges.add(body_range)
+        for child in reversed(node.children):
+            def_stack.append(child)
+
+    return scopes
+
+
+def _apply_callback_param_labels(
+    refs: List[DocRefDict],
+    call_scopes: List[Dict[str, Any]],
+    line_offset: int,
+    source_bytes: bytes,
+) -> None:
+    """
+    For each ref whose firstSegment (or rawText if single-segment) matches a
+    callback parameter name, apply the callbackParamScope label.
+
+    Only labels the first-segment ref itself (where rawText == firstSegment),
+    not children. Uses byte-range matching to determine if a ref falls within
+    a callback body.
+
+    If the matched parameter has a type annotation (e.g. `config: ToolRuntime<...>`),
+    the ref's rawText is replaced with the type name and probableKind is set to
+    "type_like". This enables the downstream resolver and resolve_inline_package_uris
+    pass to properly resolve the reference and assign package URIs.
+    """
+    if not call_scopes:
+        return
+
+    # Pre-compute line byte offsets once for all refs
+    lines = source_bytes.split(b'\n')
+    # Cumulative byte offsets for each line start (index i = byte offset of line i)
+    line_byte_offsets = [0]
+    for line in lines:
+        line_byte_offsets.append(line_byte_offsets[-1] + len(line) + 1)  # +1 for newline
+
+    for ref in refs:
+        first_seg = ref.get("firstSegment")
+        raw_text = ref.get("rawText", "")
+
+        # Only label the first-segment ref itself, not children.
+        # For single-segment refs: firstSegment is None but rawText is the name.
+        # For chain refs: firstSegment is set and we only label when rawText == firstSegment.
+        if first_seg is not None and raw_text != first_seg:
+            continue
+
+        # The candidate name to match against callback params
+        candidate_name = first_seg or raw_text
+        if not candidate_name:
+            continue
+
+        # Convert the ref's line number to a byte offset for spatial matching.
+        # ref lineStart is relative to the doc page, line_offset is the code block's
+        # start line in the doc. The difference gives us the line within the code block.
+        ref_line_in_block = ref.get("lineStart", 0) - line_offset
+        if ref_line_in_block < 0:
+            ref_line_in_block = 0
+
+        # Look up byte offset using the pre-computed line offsets
+        ref_byte_approx = line_byte_offsets[min(ref_line_in_block, len(lines))]
+
+        # Check each scope to see if this ref falls within a callback body
+        # and its candidate name matches a callback parameter.
+        # scope["params"] is a dict: {param_name: type_annotation_or_None}
+        for scope in sorted(call_scopes, key=lambda s: s["bodyEndByte"] - s["bodyStartByte"]):
+            if (scope["bodyStartByte"] <= ref_byte_approx < scope["bodyEndByte"]
+                    and candidate_name in scope["params"]):
+                type_annotation = scope["params"][candidate_name]
+                if scope["kind"] == 'callback':
+                    ref["callbackParamScope"] = {
+                        "callName": scope["callName"],
+                        "callbackName": scope["callbackName"],
+                        "params": sorted(scope["params"].keys()),
+                    }
+                else:
+                     ref["functionParamScope"] = {
+                        "functionName": scope["callName"],
+                        "params": sorted(scope["params"].keys()),
+                    }
+                # If the parameter has a type annotation, replace the ref's rawText
+                # with the type name and update probableKind to type_like. This lets
+                # the resolver and resolve_inline_package_uris handle it as a known type
+                # rather than an unknown variable name.
+                if type_annotation:
+                    ref["rawText"] = type_annotation
+                    ref["probableKind"] = "type_like"
+                break  # Use the innermost matching scope (first match)
+
 
 def _extract_code_block_with_ast(
     code_body: str,
@@ -797,7 +1289,10 @@ def _extract_code_block_with_ast(
     section_heading: Optional[str],
     surrounding_text: str,
     code_block_tags: Optional[List[str]] = None,
+    defined_entities: Optional[Dict[str, str]] = None,
 ) -> Iterator[DocRefDict]:
+    if defined_entities is None:
+        defined_entities = {}
     # Recursively handle <script> tags for frameworks using SFC (Vue, Svelte)
     # We use regex because TSX parser is fragile inside script tags with generic types.
     if language.lower() in ("tsx", "jsx", "vue", "svelte") and "<script" in code_body.lower():
@@ -809,7 +1304,7 @@ def _extract_code_block_with_ast(
                 # Recurse as pure TypeScript
                 yield from _extract_code_block_with_ast(
                     inner_code, "typescript", line_offset + inner_start_line,
-                    section_heading, surrounding_text
+                    section_heading, surrounding_text, defined_entities=defined_entities
                 )
         # Strip script tags to avoid double processing in the main AST walk
         code_body = RE_SCRIPT.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)), code_body)
@@ -819,7 +1314,9 @@ def _extract_code_block_with_ast(
         ts_lang = _normalize_ts_language(language)
         parser = get_parser(ts_lang)
     except Exception:
-        yield from _extract_code_block_with_regex(code_body, language, line_offset, section_heading, surrounding_text)
+        yield from _extract_code_block_with_regex(
+            code_body, language, line_offset, section_heading, surrounding_text, defined_entities=defined_entities
+        )
         return
 
     tree = parser.parse(code_body.encode("utf-8"))
@@ -878,6 +1375,18 @@ def _extract_code_block_with_ast(
                     return _find_new_expr_in_chain(obj)
         return None
 
+    def _is_method_definition(node) -> bool:
+        if node.type == "method_definition":
+            return True
+        curr = node.parent
+        while curr:
+            if curr.type in ("class_definition", "class_declaration"):
+                return True
+            if curr.type in ("function_definition", "function_declaration", "method_definition", "arrow_function"):
+                return False
+            curr = curr.parent
+        return False
+
     def _walk_iterative(root_node):
         def _process_new_expression(new_node):
             constructor_node = None
@@ -893,6 +1402,10 @@ def _extract_code_block_with_ast(
                 if ref:
                     # Find assignment left side
                     parent_node = new_node.parent
+                    
+                    while parent_node and parent_node.type == "parenthesized_expression":
+                        parent_node = parent_node.parent
+                        
                     if parent_node and parent_node.type in ("variable_declarator", "assignment_expression", "assignment", "short_var_declaration", "public_field_definition"):
                         var_node = parent_node.child_by_field_name("name") or parent_node.child_by_field_name("left")
                         if var_node:
@@ -928,6 +1441,11 @@ def _extract_code_block_with_ast(
                         stack.append(child)
                     continue
 
+                # Tracks a new_expression ref (e.g. StateGraph) found at the root of a
+                # multi-level method chain, so it can be wired as the parent of the first
+                # chained method after _emit_term_chain builds the rest of the refs.
+                captured_new_ref = None
+
                 if func_node:
                     func_text = _node_text(func_node)
 
@@ -958,6 +1476,21 @@ def _extract_code_block_with_ast(
                                     clean_call = f"{prop_text}()"
                                 term_line = line_offset + node.start_point[0]
                                 refs = _emit_term_chain(clean_call, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                                if refs and new_ref:
+                                    # Wire the constructor as the true root of the method chain
+                                    refs[0]["parent"] = new_ref["_id"]
+                                    constructor_name = new_ref["rawText"]
+                                    for ref in refs:
+                                        ref["firstSegment"] = constructor_name
+                                    # Cross-link immediate contexts so StateGraph and all method
+                                    # refs are mutually visible as chain neighbours.
+                                    # new_ref was already yielded but dicts are mutable, so this
+                                    # update is reflected in the all_refs list downstream.
+                                    method_ids = [ref["_id"] for ref in refs]
+                                    new_ref["context"]["immediate"].extend(method_ids)
+                                    for ref in refs:
+                                        if new_ref["_id"] not in ref["context"]["immediate"]:
+                                            ref["context"]["immediate"].insert(0, new_ref["_id"])
                                 for ref in refs:
                                     yield ref
                             # Mark func_node and all its children EXCEPT obj_child as visited,
@@ -985,6 +1518,8 @@ def _extract_code_block_with_ast(
                                 new_ref = _process_new_expression(deep_new_expr)
                                 if new_ref:
                                     yield new_ref
+                                    # Capture so we can wire it as parent of the first method ref below
+                                    captured_new_ref = new_ref
                                     
                                 # Strip "new ClassName(args)" from the start of func_text
                                 # so _emit_term_chain only sees the method chain portion
@@ -1007,6 +1542,9 @@ def _extract_code_block_with_ast(
                         if parent_node and parent_node.type == "await_expression":
                             parent_node = parent_node.parent
                         
+                        while parent_node and parent_node.type == "parenthesized_expression":
+                            parent_node = parent_node.parent
+                        
                         if parent_node and parent_node.type in ("variable_declarator", "assignment_expression", "assignment", "short_var_declaration", "public_field_definition"):
                             var_node = parent_node.child_by_field_name("name") or parent_node.child_by_field_name("left")
                             if var_node:
@@ -1017,6 +1555,27 @@ def _extract_code_block_with_ast(
                                         refs[-1]["isDestructured"] = True
                                 else:
                                     refs[-1]["variableName"] = _node_text(var_node).strip()
+
+                        # Wire the constructor (e.g. StateGraph) as the true root of the chain.
+                        # The method refs built by _emit_term_chain form their own sub-chain;
+                        # link the first method's parent to the new_expression ref so that
+                        # rootParentId propagation (done later) traces back to StateGraph.
+                        if captured_new_ref:
+                            refs[0]["parent"] = captured_new_ref["_id"]
+                            # Overwrite firstSegment for every method ref to the constructor name,
+                            # so all refs in the chain share the same root anchor.
+                            constructor_name = captured_new_ref["rawText"]
+                            for ref in refs:
+                                ref["firstSegment"] = constructor_name
+                            # Cross-link immediate contexts so StateGraph and all method
+                            # refs are mutually visible as chain neighbours.
+                            # captured_new_ref was already yielded but dicts are mutable,
+                            # so this update is reflected in the all_refs list downstream.
+                            method_ids = [ref["_id"] for ref in refs]
+                            captured_new_ref["context"]["immediate"].extend(method_ids)
+                            for ref in refs:
+                                if captured_new_ref["_id"] not in ref["context"]["immediate"]:
+                                    ref["context"]["immediate"].insert(0, captured_new_ref["_id"])
                                 
                         for ref in refs:
                             yield ref
@@ -1197,6 +1756,35 @@ def _extract_code_block_with_ast(
                 "method_definition",
                 "arrow_function",
             ):
+                if node.type in ("class_declaration", "class_definition", "enum_declaration"):
+                    name_node = node.child_by_field_name("name")
+                    if name_node:
+                        name_text = _node_text(name_node).strip()
+                        if name_text:
+                            defined_entities[name_text] = "type_like"
+                elif node.type in ("function_declaration", "function_definition"):
+                    if not _is_method_definition(node):
+                        name_node = node.child_by_field_name("name")
+                        if name_node:
+                            name_text = _node_text(name_node).strip()
+                            if name_text:
+                                defined_entities[name_text] = "callable"
+                elif node.type == "arrow_function":
+                    if not _is_method_definition(node):
+                        parent = node.parent
+                        if parent and parent.type == "variable_declarator":
+                            name_node = parent.child_by_field_name("name")
+                            if name_node:
+                                name_text = _node_text(name_node).strip()
+                                if name_text:
+                                    defined_entities[name_text] = "callable"
+                        elif parent and parent.type in ("assignment_expression", "assignment"):
+                            name_node = parent.child_by_field_name("left")
+                            if name_node:
+                                name_text = _node_text(name_node).strip()
+                                if name_text:
+                                    defined_entities[name_text] = "callable"
+
                 body_node = node.child_by_field_name("body")
                 if not body_node:
                     for child in node.children:
@@ -1238,7 +1826,9 @@ def _extract_code_block_with_ast(
             visited.add(child.id)
             sub_stack.extend(child.children)
 
-    yield from _walk_iterative(root)
+    # Collect all refs from the AST walk and template binding extractors
+    # into a list so we can apply callback parameter scope labels before yielding.
+    all_block_refs: List[DocRefDict] = list(_walk_iterative(root))
 
     # Extract template binding references from markup regions.
     # Only runs for languages that can contain template markup (JSX, Vue, Svelte, Angular).
@@ -1256,17 +1846,27 @@ def _extract_code_block_with_ast(
     )
     if has_template:
         # Curly-brace expressions: {stream.messages}, {$isLoading}, {() => stop()}, etc.
-        yield from _extract_curly_brace_expressions(
+        all_block_refs.extend(_extract_curly_brace_expressions(
             code_body, line_offset, section_heading, surrounding_text, seen, imported_names
-        )
+        ))
         # Quoted-attribute bindings: :messages="stream.messages", [messages]="stream.messages()", etc.
-        yield from _extract_quoted_attr_bindings(
+        all_block_refs.extend(_extract_quoted_attr_bindings(
             code_body, line_offset, section_heading, surrounding_text, seen, imported_names
-        )
+        ))
         # Vue structural/event directives: v-for="item in expr", v-model, v-if, v-on:event, etc.
-        yield from _extract_vue_directives(
+        all_block_refs.extend(_extract_vue_directives(
             code_body, line_offset, section_heading, surrounding_text, seen, imported_names
-        )
+        ))
+
+    # Apply callback parameter scope labels to first-segment refs.
+    # This identifies refs like "run" in "run.run_id" that originate from callback
+    # parameters (e.g. useStream({ onCreated(run) { ... } })) and labels them
+    # with metadata about the enclosing function call and callback.
+    call_scopes = _collect_call_scopes(root, source_bytes, ts_lang)
+    if call_scopes:
+        _apply_callback_param_labels(all_block_refs, call_scopes, line_offset, source_bytes)
+
+    yield from all_block_refs
 
 
 # ==================== Regex-based code block extraction (fallback) ====================
@@ -1274,7 +1874,32 @@ def _extract_code_block_with_ast(
 def _extract_code_block_with_regex(
     code_body: str, language: str, line_offset: int, section_heading: Optional[str], surrounding_text: str,
     code_block_tags: Optional[List[str]] = None,
+    defined_entities: Optional[Dict[str, str]] = None,
 ) -> Iterator[DocRefDict]:
+    if defined_entities is None:
+        defined_entities = {}
+
+    # Simple regex definition detection
+    def_pattern = re.compile(r"\b(def|function|class)\s+([a-zA-Z_]\w*)")
+    for match in def_pattern.finditer(code_body):
+        kind_keyword = match.group(1)
+        name = match.group(2)
+        if kind_keyword == "class":
+            defined_entities[name] = "type_like"
+        else:
+            # If language is python or contains python def signature, check if it's a class method
+            is_method = False
+            if kind_keyword == "def":
+                rest = code_body[match.end():].lstrip()
+                if rest.startswith("("):
+                    close_idx = rest.find(")")
+                    if close_idx != -1:
+                        params = rest[1:close_idx].strip()
+                        if params.startswith("self") or params.startswith("cls"):
+                            is_method = True
+            if not is_method:
+                defined_entities[name] = "callable"
+
     seen: set = set()
 
     call_pattern = re.compile(r"\b((?:[a-zA-Z_]\w*\.)*[a-zA-Z_]\w*)\s*\(")
@@ -1331,6 +1956,23 @@ def _extract_code_block_with_regex(
 
 
 # ==================== Main extraction function ====================
+
+def is_compound_name(name: str) -> bool:
+    """
+    Check if a name is a compound name (camelCase, PascalCase, or snake_case).
+    """
+    name_stripped = name.strip("_")
+    if "_" in name_stripped:
+        parts = [p for p in name_stripped.split("_") if p]
+        if len(parts) > 1:
+            return True
+            
+    # Transition from lowercase to uppercase
+    if re.search(r'[a-z][A-Z]', name_stripped):
+        return True
+        
+    return False
+
 
 def _build_skip_zones(content: str) -> List[Tuple[int, int]]:
     """
@@ -1452,6 +2094,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
     """
     seen_terms: set[str] = set()
     all_refs = []
+    defined_on_page: Dict[str, str] = {}
 
     # Pre-scan to identify skip zones (after unsupported code blocks)
     skip_zones = _build_skip_zones(content)
@@ -1487,7 +2130,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             display_lang = "typescript"
 
         extractor = _extract_code_block_with_ast if lang_canonical in AST_SUPPORTED_LANGUAGES else _extract_code_block_with_regex
-        for ref in extractor(code_body, lang_canonical, block_line + 1, section_heading, surrounding, code_block_tags=tokens):
+        for ref in extractor(code_body, lang_canonical, block_line + 1, section_heading, surrounding, code_block_tags=tokens, defined_entities=defined_on_page):
             ref["codeBlockLanguage"] = display_lang
             ref["codeBlockTags"] = tokens
             seen_terms.add(ref["rawText"])  # Prevent inline dupes
@@ -1505,7 +2148,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             and term[0] in ('"', "'")
             and term[-1] == term[0]
         ):
-            term = term[1:-1].strip()
+            continue
 
         # Discard trailing brackets for type-like array annotations (e.g. BaseMessage[])
         if term and term[0].isupper():
@@ -1532,7 +2175,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                 break
 
         # General code term — use chain splitter
-        for ref in _emit_term_chain(term, line, section_heading, surrounding, "inline_code", seen_terms):
+        for ref in _emit_term_chain(term, line, section_heading, surrounding, "inline_code", seen_terms, dedup_key_offset=offset):
             if ref_lang:
                 ref["codeBlockLanguage"] = ref_lang
             all_refs.append(ref)
@@ -1563,6 +2206,8 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             local_map[sh] = []
         local_map[sh].append(r["_id"])
 
+    parent_to_ref = {r["parent"]: r for r in all_refs if r["parent"]}
+
     # Resolve variables to Type definitions or function call (e.g. client -> Freeapiapp, agent -> createAgent({ model, tools: []});)
     for r in all_refs:
         if (r["probableKind"] == "unknown" or r['probableKind'] == 'callable') and r["parent"] is None and r["rawText"][0].islower():
@@ -1585,6 +2230,8 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
 
                 r_lang = r.get("codeBlockLanguage")
 
+                best_cand = None
+                best_score = -1
                 for cand in candidates:
                     if cand["_id"] == r["_id"]: continue
                     
@@ -1620,7 +2267,10 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                             best_cand = cand
                             if score == 3: break # Optimal match found
 
-                if best_cand:
+                if best_cand and not (
+                    best_score == 1 and
+                    is_builtin_reference(best_cand, parent_to_ref)
+                ):
                     if not best_cand.get("isDestructured"):
                         resolved_term = best_cand["rawText"]
                         resolved_kind = best_cand['probableKind']
@@ -1634,7 +2284,8 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                         else:
                             resolved_pkg = best_cand.get("packageURIs", [])
                     else:
-                        resolved_parent = best_cand["_id"]
+                        if r_source == "code_block":
+                            resolved_parent = best_cand["_id"]
                     return True
                 return False
 
@@ -1666,6 +2317,8 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             
             if resolved_parent:
                 r["parent"] = resolved_parent
+                if r.get('probableKind') == 'unknown':
+                    r["probableKind"] = 'property'
                 r['context']['immediate'].append(resolved_parent)
             
             if resolved_pkg and r.get("extractionSource") == "code_block":
@@ -1685,6 +2338,69 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                 root_id = parent_map[root_id]
             r["rootParentId"] = root_id
 
+    # Page-level defined entity elimination
+    eliminated_ids = set()
+    filtered_refs = []
+    
+    # First pass: identify directly eliminated references
+    for ref in all_refs:
+        raw_text = ref.get("rawText") or ""
+        normalized_name = raw_text.split("(")[0].strip()
+
+        # Check if the normalized name is defined on the page
+        if normalized_name in defined_on_page:
+            defined_kind = defined_on_page[normalized_name]
+            
+            # Check if name is compound
+            if is_compound_name(normalized_name):
+                # Compound name: remove all similar references
+                eliminated_ids.add(ref["_id"])
+                continue
+            else:
+                # Single-word name: only remove if same probable kind
+                if ref.get("probableKind") == defined_kind:
+                    eliminated_ids.add(ref["_id"])
+                    continue
+                    
+        filtered_refs.append(ref)
+        
+    # Second pass: eliminate children of eliminated references to maintain chain consistency
+    final_refs = []
+    for ref in filtered_refs:
+        parent_id = ref.get("parent")
+        root_parent_id = ref.get("rootParentId")
+        if (parent_id and parent_id in eliminated_ids) or (root_parent_id and root_parent_id in eliminated_ids):
+            eliminated_ids.add(ref["_id"])
+            continue
+        final_refs.append(ref)
+        
+    # Filter out unresolved codeblock unknowns before rebuilding indexes and maps.
+    # This prevents them from polluting the local/global contexts of other valid references.
+    def _is_unresolved_codeblock_unknown(r) -> bool:
+        pkg_uris = r.get('packageURIs')
+        return (
+            r.get('probableKind') == 'unknown' 
+            and r.get('extractionSource') == 'code_block'  
+            and not r.get('isVariableResolved')
+            and not r.get('firstSegment')
+            and not r.get('parent')
+            and not pkg_uris
+        )
+
+    all_refs = [r for r in final_refs if not _is_unresolved_codeblock_unknown(r)]
+
+    # Rebuild indexes and maps for the remaining references
+    global_ids = [r["_id"] for r in all_refs]
+    local_map = {}
+    for r in all_refs:
+        sh = r["sectionHeading"] or "UNKNOWN"
+        if sh not in local_map:
+            local_map[sh] = []
+        local_map[sh].append(r["_id"])
+
+    # Update extractionIndex for remaining references
+    for i, ref in enumerate(all_refs):
+        ref["extractionIndex"] = i
 
      # all_refs is already sorted by lineStart above
     id_to_index = {r["_id"]: r["extractionIndex"] for r in all_refs}
@@ -1692,9 +2408,16 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
     # Build a quick id -> ref lookup for language/framework filtering below
     id_to_ref = {r["_id"]: r for r in all_refs}
     
+    # Since immediate only contains backward chain refs, any ref F that lists
+    # R in its immediate context is a forward sibling of R — invert that here.
+    forward_chain_map: Dict[str, Set[str]] = {}
+    for r in all_refs:
+        for ancestor_id in r["context"]["immediate"]:
+            forward_chain_map.setdefault(ancestor_id, set()).add(r["_id"])
 
     # Assign contexts to each ref
     for r in all_refs:
+
         sh = r["sectionHeading"] or "UNKNOWN"
         target_idx = r["extractionIndex"]
         r_lang = r.get("codeBlockLanguage")
@@ -1723,11 +2446,13 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                 return False
             return True
 
-        local_tids = [tid for tid in local_map[sh] if tid != r["_id"] and _is_lang_fw_compatible(tid)]
+        forward_siblings = forward_chain_map.get(r["_id"], set())
+
+        local_tids = [tid for tid in local_map[sh] if tid != r["_id"] and _is_lang_fw_compatible(tid) and tid not in forward_siblings]
         local_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
         r["context"]["local"] = local_tids
 
-        global_tids = [tid for tid in global_ids if tid != r["_id"] and _is_lang_fw_compatible(tid)]
+        global_tids = [tid for tid in global_ids if tid != r["_id"] and _is_lang_fw_compatible(tid) and tid not in forward_siblings]
         global_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
         r["context"]["global"] = global_tids
 

@@ -18,7 +18,9 @@ def normalize_ref(ref):
         "filePath": ref.get("filePath"),
         "lineStart": ref.get("lineStart"),
         "rawText": ref.get("rawText").split("(")[0].strip(),
+        "firstSegment": ref.get("firstSegment"),
         "probableKind": ref.get("probableKind"),
+        "codeBlockLanguage": ref.get("codeBlockLanguage"),
         "codeBlockTags": tuple(sorted(ref.get("codeBlockTags") or [])),
         "packageURIs": tuple(sorted(ref.get("packageURIs") or [])),
         "pageLanguages": tuple(sorted(ref.get("pageLanguages") or [])),
@@ -37,7 +39,9 @@ def get_key(ref):
         normalized["codeBlockTags"],
         normalized["packageURIs"],
         normalized["pageLanguages"],
+        normalized['firstSegment'],
         # normalized["context"],
+        normalized["codeBlockLanguage"],
     )
 
 
@@ -123,7 +127,13 @@ def run_tests(
     extracted_file="extracted_doc_refs.json",
     test_file="test/extracted_doc_refs_test.json"
 ):
-    extracted_path = Path(extracted_file)
+    # Check in /tmp first to prefer the newly generated file in sandbox/read-only environments
+    tmp_path = Path("/tmp") / extracted_file
+    if tmp_path.exists():
+        extracted_path = tmp_path
+    else:
+        extracted_path = Path(extracted_file)
+
     test_path = Path(test_file)
 
     if not test_path.exists():

@@ -10,7 +10,7 @@ if str(project_root) not in sys.path:
 
 # Import extract_code_entities from scripts.run_pipeline to avoid duplicating extraction logic
 from scripts.run_pipeline import extract_code_entities
-
+from rich import print
 
 def freeze_parameters(parameters):
     """
@@ -38,21 +38,13 @@ def freeze_inheritance(chain):
         return ()
     return tuple(chain)
 
-def freeze_associate_type(type):
+def freeze_list(list):
     """
-    Convert associate list to a hashable tuple.
+    Sort and convert list to a hashable tuple.
     """
-    if not type:
+    if not list:
         return ()
-    return tuple(sorted(type))
-
-def freeze_aliases(aliases):
-    """
-    Sort and convert aliases list to a hashable tuple.
-    """
-    if not aliases:
-        return ()
-    return tuple(sorted(aliases))
+    return tuple(sorted(list))
 
 
 def normalize_entity(ent):
@@ -74,8 +66,9 @@ def normalize_entity(ent):
         "isOverloaded": ent.get("isOverloaded"),
         "parameters": freeze_parameters(ent.get("parameters")),
         "inheritanceChain": freeze_inheritance(ent.get("inheritanceChain")),
-        "aliases": freeze_aliases(ent.get("aliases")),
-        "associatedType": freeze_associate_type(associated_type) if isinstance(associated_type, list) else associated_type,
+        "aliases": freeze_list(ent.get("aliases")),
+        "reExportedFrom": freeze_list(ent.get("reExportedFrom")),
+        "associatedType": freeze_list(associated_type) if isinstance(associated_type, list) else associated_type,
         "language": ent.get("language"),
         "packageURI": ent.get("packageURI"),
     }
@@ -93,7 +86,11 @@ def get_key(ent):
         normalized["parentName"],
         normalized["name"],
         normalized["type"],
+        normalized["inheritanceChain"],
+        normalized["aliases"],
         normalized["associatedType"],
+        normalized["reExportedFrom"],
+        normalized["packageURI"],
     )
 
 
@@ -191,8 +188,13 @@ def run_tests():
 
     # Step 2: Save the result to test/extracted_entities.json
     print(f"Saving extracted entities to {extracted_file}...")
-    with open(extracted_file, "w") as f:
-        json.dump(extracted_entities, f, indent=2)
+    try:
+        with open(extracted_file, "w") as f:
+            json.dump(extracted_entities, f, indent=2)
+    except OSError:
+        extracted_file = Path("/tmp/extracted_entities.json")
+        with open(extracted_file, "w") as f:
+            json.dump(extracted_entities, f, indent=2)
 
     # Step 3: Compare with test/extracted_entities_test.json
     if not test_file.exists():
@@ -201,7 +203,7 @@ def run_tests():
 
     with open(test_file) as f:
         test_entities = json.load(f)
-
+            
     print(f"\n--- Running Code Entity Extraction Tests ---")
 
     # Only compare entities in files that were actually scanned/extracted in this run

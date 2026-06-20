@@ -231,7 +231,7 @@ JS_BUILTIN_METHODS: set = {
     "flat", "flatMap", "slice", "splice", "join",
     "push", "pop", "shift", "unshift", "concat",
     "sort", "reverse", "fill", "copyWithin",
-    "keys", "values", "entries", "at",
+    "keys", "entries", "at",
     # Object / Array static helpers
     "assign", "defineProperty", "freeze", "keys",
      "entries", "fromEntries", "from", "of", "isArray",

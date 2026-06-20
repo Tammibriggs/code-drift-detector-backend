@@ -12,7 +12,7 @@ doc_references.json
 extracted_entities.json
 extracted_doc_refs.json
 pipeline_report.txt
-evaluation_report.txt
+evaluation_report.log
 RecoDoc-split.pdf
 resolution_report.txt
 test.md

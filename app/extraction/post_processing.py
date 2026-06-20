@@ -34,7 +34,7 @@ def _resolve_source_module(specifier: str, language: str | None) -> str:
     return specifier
 
 
-def _is_package_uri_match(ent_pkg: str | None, ref_pkg: str | None) -> bool:
+def _is_package_uri_match(ent_pkg: str | None, ref_pkg: str | None, lang: str | None, name = None) -> bool:
     """
     Check whether two package URI strings refer to the same package.
 
@@ -54,6 +54,13 @@ def _is_package_uri_match(ent_pkg: str | None, ref_pkg: str | None) -> bool:
     ref_segs = get_segments(ref_pkg)
     if not ent_segs or not ref_segs:
         return False
+    
+    if lang == 'python':
+        # if ent_pkg == 'prebuilt':
+        #     print(lang, ent_segs, ref_segs)
+        if any(pkg in ref_segs for pkg in ent_segs):
+            # print('reached', lang, ent_segs, ref_segs)
+            return True
     # Either package is a prefix of the other
     if len(ent_segs) <= len(ref_segs):
         if ref_segs[: len(ent_segs)] == ent_segs:
@@ -171,7 +178,7 @@ def process_aliases_and_reexports(
             current = original_name
             for _ in range(10):
                 has_entity = any(
-                    _is_package_uri_match(ent.get("packageURI"), alias_pkg)
+                    _is_package_uri_match(ent.get("packageURI"), alias_pkg, lang)
                     for ent in entity_by_name_lang.get((current, lang), [])
                 )
                 if (current, alias_pkg, lang) in alias_graph and not has_entity:
@@ -180,7 +187,7 @@ def process_aliases_and_reexports(
                     break
             target = None
             for ent in entity_by_name_lang.get((current, lang), []):
-                if _is_package_uri_match(ent.get("packageURI"), alias_pkg):
+                if _is_package_uri_match(ent.get("packageURI"), alias_pkg, lang):
                     target = ent
                     break
             if target and target.get("type") in ("class", "function"):
@@ -199,7 +206,7 @@ def process_aliases_and_reexports(
 
             # Relative/local imports stay in the same package
             target_pkg = re_exporting_pkg if src_pkg.startswith(".") else src_pkg
-
+            
             if alias_name == "*":
                 # Wildcard re-export: annotate ALL entities from the source package.
                 # Members are already covered because every member entity will be
@@ -207,19 +214,22 @@ def process_aliases_and_reexports(
                 for ent in entities:
                     if (
                         ent.get("language") == lang
-                        and _is_package_uri_match(ent.get("packageURI"), target_pkg)
+                        and _is_package_uri_match(ent.get("packageURI"), target_pkg, lang, original_name)
                         and re_exporting_pkg != ent.get("packageURI")
                     ):
                         if re_exporting_pkg not in ent.get("reExportedFrom", []):
                             ent.setdefault("reExportedFrom", []).append(re_exporting_pkg)
             else:
+                # if alias.get('name') == 'BaseMessage' and lang == 'python':
+                #     print("Reexport:", ent.get("packageURI"), target_pkg, re_exporting_pkg, lang)
                 # Named re-export: find the parent entity by its canonical name.
                 target = None
                 for ent in entity_by_name_lang.get((original_name, lang), []):
-                    if ent.get("type") in ("class", "function", 'interface', 'type') and _is_package_uri_match(ent.get("packageURI"), target_pkg):
-                        # if alias.get('name') == 'tool' and lang == 'typescript':
-                        #     print(ent)
+                    if ent.get("type") in ("class", "function", 'interface', 'type') and _is_package_uri_match(ent.get("packageURI"), target_pkg, lang, original_name):
+                        
                         target = ent
+                        # if alias.get('name') == 'ToolRuntime' and lang == 'python':
+                        #     print(target, re_exporting_pkg, target.get("packageURI"))
                         break
 
                 if target and re_exporting_pkg != target.get("packageURI"):

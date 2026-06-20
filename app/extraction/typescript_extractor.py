@@ -2,6 +2,11 @@
 TypeScript/JavaScript code entity extractor using Tree-sitter.
 Extracts exported functions, classes, methods, interfaces, types, enums,
 accessor fields, parameters, and class inheritance.
+
+Change: After extracting a function entity, any associated types that are
+defined locally in the same file but not exported are also extracted
+(with isExported=False). This ensures that types used exclusively as
+return/param types of exported functions are still captured in the index.
 """
 
 from typing import Iterator
@@ -22,6 +27,18 @@ SKIP_PATTERNS = [
 
 # Supporting type entity types — stored in index but not flagged as "undocumented"
 SUPPORTING_TYPES = {"interface", "type", "enum"}
+
+# Declaration node types that can be pulled in implicitly.
+# These are the kinds of top-level declarations we want to capture when
+# they are referenced as an associated type of an exported function but
+# are not themselves exported.
+_IMPLICIT_DECL_TYPES = {
+    "interface_declaration",
+    "type_alias_declaration",
+    "class_declaration",
+    "abstract_class_declaration",
+    "enum_declaration",
+}
 
 
 class TypeScriptExtractor(BaseExtractor):
@@ -874,6 +891,242 @@ class TypeScriptExtractor(BaseExtractor):
                     "associatedType": [],
                 }
 
+    # ------------------------------------------------------------------ #
+    #  NEW: implicit extraction of non-exported types                      #
+    # ------------------------------------------------------------------ #
+
+    def _extract_implicit_type(
+        self,
+        type_name: str,
+        all_local_decls: dict,
+        exported_names: dict,
+        file_path: str,
+        source_bytes: bytes,
+        already_extracted: set[str],
+    ) -> Iterator[CodeEntityDict]:
+        """
+        Yield entities for a locally-defined type that is NOT exported but is
+        referenced as an associatedType of an exported function/method/class.
+
+        Guards:
+          - `type_name` must appear in `all_local_decls` (defined in this file).
+          - `type_name` must NOT appear in `exported_names` (not already exported).
+          - `type_name` must NOT be in `already_extracted` (deduplication).
+
+        Entities yielded here carry `isExported=False` so downstream consumers
+        can distinguish them from proper exports while still having their shape
+        in the index.
+        """
+        if (
+            type_name in already_extracted
+            or type_name in exported_names
+            or type_name not in all_local_decls
+        ):
+            return
+
+        decl = all_local_decls[type_name]
+        already_extracted.add(type_name)
+
+        if decl.type == "interface_declaration":
+            name_node = decl.child_by_field_name("name")
+            if not name_node:
+                return
+            heritage = self._extract_class_heritage(decl, source_bytes)
+            yield {
+                "name": type_name,
+                "type": "interface",
+                "filePath": file_path,
+                "lineStart": decl.start_point[0] + 1,
+                "lineEnd": decl.end_point[0] + 1,
+                "signature": type_name,
+                "parentName": None,
+                "isExported": False,           # ← not exported; pulled in implicitly
+                "isSupportingType": True,
+                "parameters": [],
+                "inheritanceChain": heritage,
+                "aliases": [],
+                "associatedType": [type_name],
+            }
+            param_defaults = self._extract_type_param_defaults(decl, source_bytes)
+            for member_entity in self._extract_interface_members(decl, type_name, file_path, source_bytes):
+                member_entity["aliases"] = []
+                member_entity["isExported"] = False
+                if param_defaults:
+                    member_entity["associatedType"] = self._substitute_type_params(
+                        member_entity["associatedType"], param_defaults
+                    )
+                yield member_entity
+
+        elif decl.type == "type_alias_declaration":
+            heritage = self._extract_type_heritage(decl, source_bytes)
+            yield {
+                "name": type_name,
+                "type": "type",
+                "filePath": file_path,
+                "lineStart": decl.start_point[0] + 1,
+                "lineEnd": decl.end_point[0] + 1,
+                "signature": type_name,
+                "parentName": None,
+                "isExported": False,
+                "isSupportingType": True,
+                "parameters": [],
+                "inheritanceChain": heritage,
+                "aliases": [],
+                "associatedType": [type_name],
+            }
+            param_defaults = self._extract_type_param_defaults(decl, source_bytes)
+            for member_entity in self._extract_type_members(decl, type_name, file_path, source_bytes):
+                member_entity["aliases"] = []
+                member_entity["isExported"] = False
+                if param_defaults:
+                    member_entity["associatedType"] = self._substitute_type_params(
+                        member_entity["associatedType"], param_defaults
+                    )
+                yield member_entity
+
+        elif decl.type in ("class_declaration", "abstract_class_declaration"):
+            heritage = self._extract_class_heritage(decl, source_bytes)
+            yield {
+                "name": type_name,
+                "type": "class",
+                "filePath": file_path,
+                "lineStart": decl.start_point[0] + 1,
+                "lineEnd": decl.end_point[0] + 1,
+                "signature": type_name,
+                "parentName": None,
+                "isExported": False,
+                "isSupportingType": False,
+                "parameters": [],
+                "inheritanceChain": heritage,
+                "aliases": [],
+                "associatedType": [type_name],
+            }
+            for method_entity in self._extract_class_methods(decl, type_name, file_path, source_bytes):
+                method_entity["aliases"] = []
+                method_entity["isExported"] = False
+                yield method_entity
+            accessor_names: set[str] = set()
+            for accessor_entity in self._extract_class_accessors(decl, type_name, file_path, source_bytes):
+                accessor_entity["aliases"] = []
+                accessor_entity["isExported"] = False
+                accessor_names.add(accessor_entity["name"])
+                yield accessor_entity
+            for field_entity in self._extract_class_fields(decl, type_name, file_path, source_bytes, skip_names=accessor_names):
+                field_entity["aliases"] = []
+                field_entity["isExported"] = False
+                yield field_entity
+
+        elif decl.type == "enum_declaration":
+            yield {
+                "name": type_name,
+                "type": "enum",
+                "filePath": file_path,
+                "lineStart": decl.start_point[0] + 1,
+                "lineEnd": decl.end_point[0] + 1,
+                "signature": type_name,
+                "parentName": None,
+                "isExported": False,
+                "isSupportingType": True,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": [type_name],
+            }
+            for member_entity in self._extract_enum_members(decl, type_name, file_path, source_bytes):
+                member_entity["aliases"] = []
+                member_entity["isExported"] = False
+                yield member_entity
+
+    def _extract_type_param_defaults(self, decl, source_bytes: bytes) -> dict[str, str]:
+        """
+        Extract generic type parameter default mappings from a type/interface declaration.
+
+        For `type AIMessage<ToolCall = DefaultToolCall>`:
+            returns {"ToolCall": "DefaultToolCall"}
+
+        Only captures defaults that resolve to a named type (PascalCase identifier or
+        generic base name). Params without a default, or whose default is a primitive
+        or complex inline type that can't be reduced to a name, are omitted.
+        """
+        defaults: dict[str, str] = {}
+
+        for child in decl.children:
+            if child.type != "type_parameters":
+                continue
+
+            for param in child.children:
+                if param.type != "type_parameter":
+                    continue
+
+                # --- Extract the parameter name ---
+                # tree-sitter may expose it via field "name" or as the first type_identifier child
+                name_node = param.child_by_field_name("name")
+                if not name_node:
+                    for c in param.children:
+                        if c.type == "type_identifier":
+                            name_node = c
+                            break
+                if not name_node:
+                    continue
+                param_name = self._get_node_text(name_node, source_bytes)
+
+                # --- Find the default type (after '=') ---
+                # tree-sitter may expose it via field "value", or it may just be
+                # the node that immediately follows an '=' token.
+                default_node = param.child_by_field_name("value")
+                if not default_node:
+                    found_eq = False
+                    for c in param.children:
+                        if c.type == "=":
+                            found_eq = True
+                        elif found_eq and c.type not in (",",):
+                            default_node = c
+                            break
+
+                if not default_node:
+                    continue
+
+                default_text = self._get_node_text(default_node, source_bytes).strip()
+
+                # Resolve to a base name; skip primitives / anonymous types
+                if default_node.type in ("type_identifier", "identifier"):
+                    defaults[param_name] = default_text
+                elif default_node.type == "generic_type":
+                    # e.g. Array<string>  →  "Array"
+                    defaults[param_name] = default_text.split("<")[0].strip()
+                else:
+                    # Union, intersection, conditional, etc. — grab first PascalCase name
+                    names = extract_associated_types(default_text, LANGUAGE)
+                    if names:
+                        defaults[param_name] = names[0]
+
+        return defaults
+    
+    def _substitute_type_params(
+        self,
+        types: list[str],
+        param_defaults: dict[str, str],
+    ) -> list[str]:
+        """
+        Replace any generic type parameter name in `types` with its declared default.
+        Deduplicates the result while preserving order.
+
+        Example:
+            types=["ToolCall", "InvalidToolCall"],
+            param_defaults={"ToolCall": "DefaultToolCall"}
+            → ["DefaultToolCall", "InvalidToolCall"]
+        """
+        if not param_defaults:
+            return types
+        seen: set[str] = set()
+        result: list[str] = []
+        for t in types:
+            resolved = param_defaults.get(t, t)
+            if resolved not in seen:
+                seen.add(resolved)
+                result.append(resolved)
+        return result
+
     def extract(self, file_path: str, source_bytes: bytes) -> Iterator[CodeEntityDict]:
         """
         Parse a TS/JS file and yield exported code entities and alias records.
@@ -882,7 +1135,11 @@ class TypeScriptExtractor(BaseExtractor):
                   Also pre-scans for top-level function overload stubs (bodyless
                   function_declaration nodes) so the concrete implementation can be
                   tagged isOverloaded=True.
+                  NEW: Also builds all_local_decls — a map of every top-level
+                  declaration name → its AST node, regardless of export status.
           Pass 2: Process declarations, yield entities and alias records.
+                  NEW: After each function/method entity, check its associatedTypes
+                  against all_local_decls and pull in any non-exported ones.
         """
         parser, language = self._get_parser_and_language(file_path)
         tree = parser.parse(source_bytes)
@@ -890,7 +1147,8 @@ class TypeScriptExtractor(BaseExtractor):
 
         # ============================================================
         # PASS 1: Collect exports, imports, variable aliases, and
-        #         top-level function overload stub names
+        #         top-level function overload stub names.
+        #         NEW: also populate all_local_decls.
         # ============================================================
 
         # Maps internal_name -> list of exported alias names
@@ -904,10 +1162,22 @@ class TypeScriptExtractor(BaseExtractor):
         # name -> accumulated associated type tokens from top-level @overload stubs
         top_level_overload_types: dict[str, list[str]] = {}
         # Maps local imported name -> source module string (for import-then-export detection)
-        # e.g. import { AIMessage } from "@langchain/core" -> import_sources["AIMessage"] = "@langchain/core"
         import_sources: dict[str, str] = {}
 
+        # NEW: Maps every top-level declaration name → its AST node.
+        # Populated for ALL declarations (exported or not) so that Pass 2 can
+        # pull in non-exported types referenced by exported functions.
+        all_local_decls: dict[str, object] = {}
+
         for child in root.children:
+
+            # ---- Collect all top-level named declarations (exported or not) ----
+            # We do this first so the map is complete before export logic runs.
+            if child.type in _IMPLICIT_DECL_TYPES:
+                name_node = child.child_by_field_name("name")
+                if name_node:
+                    decl_name = self._get_node_text(name_node, source_bytes)
+                    all_local_decls[decl_name] = child
 
             # --- import { X as Y } from './mod' or import { X } from 'mod' ---
             if child.type == "import_statement":
@@ -986,6 +1256,13 @@ class TypeScriptExtractor(BaseExtractor):
                         if n:
                             nm = self._get_node_text(n, source_bytes)
                             exported_names.setdefault(nm, []).append(nm)
+                            # NEW: also register inline-exported declarations in all_local_decls
+                            # so that if another function's associatedType points to an
+                            # exported type in the same file, it's still present in the map
+                            # (even though it won't be pulled in implicitly, the guard
+                            # `type_name not in exported_names` prevents double-emission).
+                            if decl.type in _IMPLICIT_DECL_TYPES:
+                                all_local_decls[nm] = decl
                     if decl.type in ("function_declaration", "function_signature"):
                         has_body = decl.type == "function_declaration" and any(c.type == "statement_block" for c in decl.children)
                         if not has_body:
@@ -1164,6 +1441,24 @@ class TypeScriptExtractor(BaseExtractor):
         # PASS 2: Process declarations (inline exports + detached exports)
         # ============================================================
 
+        # NEW: tracks which non-exported type names have already been implicitly
+        # extracted, so we don't yield them more than once even when multiple
+        # exported functions share the same associated type.
+        implicitly_extracted: set[str] = set()
+
+        # NEW: thin helper defined before _process_declaration so call sites
+        # inside that function can reference it without a forward-reference issue.
+        def _extract_implicit(type_name: str) -> Iterator[CodeEntityDict]:
+            """Delegate to _extract_implicit_type with the closed-over state."""
+            yield from self._extract_implicit_type(
+                type_name,
+                all_local_decls,
+                exported_names,
+                file_path,
+                source_bytes,
+                implicitly_extracted,
+            )
+
         def _process_declaration(decl) -> Iterator[CodeEntityDict]:
             """Process a single declaration node and yield entity dicts."""
             entity = None
@@ -1253,8 +1548,9 @@ class TypeScriptExtractor(BaseExtractor):
                         "arrow_function", "function", "function_expression"
                     )
                     if is_function:
+                        assoc_types = extract_associated_types(self._extract_return_type(fn_node, source_bytes), LANGUAGE)
                         sig = self._extract_signature(fn_node, source_bytes, name_override=name)
-                        entity = {
+                        fn_entity = {
                             "name": name,
                             "type": "function",
                             "filePath": file_path,
@@ -1267,11 +1563,12 @@ class TypeScriptExtractor(BaseExtractor):
                             "parameters": self._extract_parameters(fn_node, source_bytes),
                             "inheritanceChain": [],
                             "aliases": [],
-                            "associatedType": extract_associated_types(self._extract_return_type(fn_node, source_bytes), LANGUAGE),
+                            "associatedType": assoc_types,
                         }
-                    if entity:
-                        yield entity
-                        entity = None
+                        yield fn_entity
+                        # NEW: pull in non-exported types referenced by this function
+                        for t in assoc_types:
+                            yield from _extract_implicit(t)
                 return
 
             elif decl.type in ("class_declaration", "abstract_class_declaration"):
@@ -1308,6 +1605,9 @@ class TypeScriptExtractor(BaseExtractor):
                 for method_entity in self._extract_class_methods(decl, name, file_path, source_bytes):
                     method_entity["aliases"] = []
                     yield method_entity
+                    # NEW: pull in non-exported types referenced by this method
+                    for t in method_entity.get("associatedType", []):
+                        yield from _extract_implicit(t)
 
                 # Extract sub-resource accessor fields and collect names
                 accessor_names: set[str] = set()
@@ -1353,8 +1653,13 @@ class TypeScriptExtractor(BaseExtractor):
                 yield entity
 
                 # Extract property and method members from the interface body
+                param_defaults = self._extract_type_param_defaults(decl, source_bytes)
                 for member_entity in self._extract_interface_members(decl, name, file_path, source_bytes):
                     member_entity["aliases"] = []
+                    if param_defaults:
+                        member_entity["associatedType"] = self._substitute_type_params(
+                            member_entity["associatedType"], param_defaults
+                        )
                     yield member_entity
                 return
 
@@ -1390,8 +1695,13 @@ class TypeScriptExtractor(BaseExtractor):
                 yield entity
 
                 # Extract property and method members from the type body
+                param_defaults = self._extract_type_param_defaults(decl, source_bytes)
                 for member_entity in self._extract_type_members(decl, name, file_path, source_bytes):
                     member_entity["aliases"] = []
+                    if param_defaults:
+                        member_entity["associatedType"] = self._substitute_type_params(
+                            member_entity["associatedType"], param_defaults
+                        )
                     yield member_entity
                 return
 
@@ -1431,6 +1741,11 @@ class TypeScriptExtractor(BaseExtractor):
 
             if entity:
                 yield entity
+                # NEW: for function entities built via the early-return path above
+                # (function_declaration), pull in associated non-exported types now.
+                if entity["type"] == "function":
+                    for t in entity.get("associatedType", []):
+                        yield from _extract_implicit(t)
 
         # Iterate root-level nodes: inline exports and detached definitions
         for child in root.children:
@@ -1454,6 +1769,11 @@ class TypeScriptExtractor(BaseExtractor):
                         yield entity
                     elif entity.get("parentName") and entity["parentName"] in exported_names:
                         # Members (methods, accessors, properties, constants) whose parent is exported
+                        yield entity
+                    # NEW: implicitly-extracted entities (isExported=False) have no entry in
+                    # exported_names by definition; they are identified by isExported=False and
+                    # always yielded regardless of the exported_names check.
+                    elif not entity.get("isExported", True):
                         yield entity
 
             elif child.type == "expression_statement":
@@ -1503,6 +1823,7 @@ class TypeScriptExtractor(BaseExtractor):
                     if fn_node and fn_node.type in (
                         "arrow_function", "function", "function_expression"
                     ):
+                        assoc_types = extract_associated_types(self._extract_return_type(fn_node, source_bytes), LANGUAGE)
                         yield {
                             "name": prop_name,
                             "type": "method",
@@ -1518,8 +1839,11 @@ class TypeScriptExtractor(BaseExtractor):
                             "parameters": self._extract_parameters(fn_node, source_bytes),
                             "inheritanceChain": [],
                             "aliases": [],
-                            "associatedType": extract_associated_types(self._extract_return_type(fn_node, source_bytes), LANGUAGE),
+                            "associatedType": assoc_types,
                         }
+                        # NEW: pull in non-exported types referenced by this post-decl method
+                        for t in assoc_types:
+                            yield from _extract_implicit(t)
 
         # Yield all alias records at the end
         yield from alias_records

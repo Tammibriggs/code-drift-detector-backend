@@ -887,10 +887,13 @@ class PythonExtractor(BaseExtractor):
         #   2. Aliased imports: from langchain_core import AIMessage as _AI -> covered by alias chain
         #   3. Import + assign: from langchain_core import _AI; AIMessage = _AI -> handled below
         # Only names in __all__ (if defined) or all imported names (if no __all__).
-        if is_init and import_sources:
+        
+        is_reexport_shim = bool(all_exports)  # any file with __all__ acts as a reexport surface
+
+        if (is_init or is_reexport_shim) and import_sources:
             for local_name, source_mod in import_sources.items():
                 # Filter by __all__ if defined
-                is_public = (all_exports is None or local_name in all_exports)
+                is_public = (all_exports is None or local_name in all_exports) if is_init else (all_exports is not None and local_name in all_exports)
                 # Skip private-looking names (they may be re-assigned to a public name below)
                 if not is_public or local_name.startswith("_"):
                     continue

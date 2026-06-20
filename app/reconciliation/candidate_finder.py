@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 from ahocorasick_rs import AhoCorasick, MatchKind
 from rapidfuzz.distance import Levenshtein
+from rich import print
 
 
 # Maximum edit distance for fuzzy matching
@@ -20,6 +21,7 @@ MIN_FUZZY_TERM_LENGTH = 4
 
 @dataclass
 class Candidate:
+    
     """A CodeEntity candidate for a given doc term."""
     entity_id: str           # MongoDB ObjectId as string
     name: str                # Entity name (e.g., "executeMethod")
@@ -31,10 +33,19 @@ class Candidate:
     signature: str           # Full signature
     language: str            # The language of the code entity
     package_uri: str | None  # The package URI of the entity
+    associated_type: list[str]
     line_start: int | None = None
     line_end: int | None = None
     match_type: str = "exact"  # "exact" or "fuzzy"
     edit_distance: int = 0     # 0 for exact, >0 for fuzzy
+
+    def __eq__(self, other):
+        if not isinstance(other, Candidate):
+            return NotImplemented
+        return self.entity_id == other.entity_id
+
+    def __hash__(self):
+        return hash(self.entity_id)
 
 
 def _normalize_name(name: str) -> str:
@@ -145,7 +156,17 @@ class CandidateFinder:
         self._all_normalized = list(self._normalized_to_names.keys())
         self._candidate_cache = {}
 
-    def find_candidates(self, raw_text: str, code_block_language: str | None = None, package_uris: list[str] | None = None, page_languages: list[str] | None = None) -> list[Candidate]:
+    def find_candidates(
+        self, 
+        raw_text: str, 
+        extraction_source: str,
+        code_block_language: str | None = None, 
+        package_uris: list[str] | None = None, 
+        page_languages: list[str] | None = None, 
+        line_start: int = 0, 
+        probable_kind: str = None, 
+        ref_parent: str | None = None) -> list[Candidate]:
+        
         """
         Find all candidate entities for a given doc reference term.
         Returns a list of Candidate objects sorted by match quality.
@@ -155,9 +176,11 @@ class CandidateFinder:
         # Cache lookup
         package_uris_key = tuple(sorted(package_uris)) if package_uris else None
         page_languages_key = tuple(sorted(page_languages)) if page_languages else None
-        cache_key = (base_name, code_block_language, package_uris_key, page_languages_key)
+        cache_key = (base_name, code_block_language, package_uris_key, page_languages_key, extraction_source)
 
         if cache_key in self._candidate_cache:
+            # if base_name == 'compile' and line_start == 729:
+            #     print(cache_key, list(self._candidate_cache[cache_key]), package_uris_key)
             return list(self._candidate_cache[cache_key])
 
         qualifier = _extract_qualifier(raw_text)
@@ -174,13 +197,23 @@ class CandidateFinder:
             if page_languages:
                 return entity_lang.lower() in (l.lower() for l in page_languages)
             return True
+        
+        # The reason for using get_segments instead of just checking if "entity_package" is in the docs URI is because
+        # when "in" is used URI like "langchain" match with "@langchain/core" even though "@" is present. 
+        def get_segments(pkg: str) -> list[str]:
+            p = pkg.lower()
+            for char in ('/', '.'):
+                p = p.replace(char, ' ')
+            return [s for s in p.split() if s]
 
         def _is_package_match(entity_package: str | None, re_exported_from: list[str] | None = None) -> bool:
             # If no packageURIs on the ref, allow any entity
             if not package_uris:
                 return True
             # Match if the entity's primary packageURI is a substring of any ref packageURI
-            if entity_package and any(entity_package in uri for uri in package_uris):
+            # if entity_package:
+            #     print("code:", get_segments(entity_package), "doc:", [get_segments(uri) for uri in package_uris],  any(ent_pkg and any(ent_pkg in get_segments(uri) for uri in package_uris) for ent_pkg in get_segments(entity_package)))
+            if entity_package and any(ent_pkg and any(ent_pkg in get_segments(uri) for uri in package_uris) for ent_pkg in get_segments(entity_package)):
                 return True
             # Also match if any reExportedFrom entry is a substring of any ref packageURI.
             # This allows e.g. `from "langchain"` to match an entity defined in `@langchain/core`
@@ -256,23 +289,39 @@ class CandidateFinder:
         #                             self._make_candidate(entity, "fuzzy", dist)
         #                         )
 
-        # # --- Pre-filter by qualifier if available ---
-        # if qualifier and len(candidates) > 1:
-        #     qualified = [
-        #         c for c in candidates
-        #         if c.parent_name and (
-        #             c.parent_name == qualifier
-        #             or _normalize_name(c.parent_name) == _normalize_name(qualifier)
-        #             # Also match if qualifier is an alias of the parent entity
-        #             or any(
-        #                 qualifier in e.get("aliases", []) or _normalize_name(qualifier) in [_normalize_name(a) for a in e.get("aliases", [])]
-        #                 for e in self._name_to_entities.get(c.parent_name, [])
-        #             )
-        #         )
-        #     ]
-        #     # Only narrow if the qualifier actually matched something
-        #     if qualified:
-        #         candidates = qualified
+        def matches_ref_package(candidate):
+            return any(
+                candidate.package_uri in ref_uri
+                for ref_uri in package_uris
+            )
+
+        allowed_types = ["class", "function", "interface", "type", "enum", "constant"]
+        
+        if package_uris:
+            if probable_kind == 'unknown' and not ref_parent and extraction_source == 'inline_code':
+                allowed_types.append('method')  # [might overfit]
+            candidates = [
+                c for c in candidates
+                if c.entity_type in tuple(allowed_types)
+            ]
+
+            primary_matches = [
+                c for c in candidates
+                if c.package_uri and any(c.package_uri in uri for uri in package_uris)
+            ]
+
+            if primary_matches:
+                primary_languages = {c.language for c in primary_matches}
+                candidates = [
+                    c for c in candidates
+                    if c.language not in primary_languages  # keep other languages as-is
+                ] + primary_matches
+
+        # if base_name == 'Root' and line_start == 235:
+        #     print('Exact:', exact_entities, 
+        #     "Alias:", alias_entities, 
+        #     "Candidate:", candidates, 
+        #     "Packages:", package_uris)
 
         # Sort: exact before fuzzy, then by edit distance
         candidates.sort(key=lambda c: (0 if c.match_type == "exact" else 1, c.edit_distance))
@@ -295,6 +344,7 @@ class CandidateFinder:
             package_uri=entity.get("packageURI"),
             line_start=entity.get("lineStart"),
             line_end=entity.get("lineEnd"),
+            associated_type=entity.get("associatedType"),
             match_type=match_type,
             edit_distance=edit_distance,
         )

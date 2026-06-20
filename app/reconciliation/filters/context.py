@@ -4,8 +4,10 @@ Uses surrounding doc context to disambiguate candidates when multiple entities s
 Implements RecoDoc CodeEntity inheritance parameters restricting checks to class-based definitions.
 """
 
+from typing import Dict
 import re
 from app.reconciliation.candidate_finder import Candidate
+from rich import print 
 
 
 def _compute_name_similarity(code_term: str, parent_name: str) -> float:
@@ -28,6 +30,7 @@ def filter_by_context(
     all_entities_map: dict,
     cid_to_context_entities: dict | None = None,
     class_to_descendants: dict | None = None,
+    has_parent: bool = False,
 ) -> tuple[list[Candidate], str | None]:
     """
     Filter 2: Context Filter for Accessors and Callables.
@@ -38,33 +41,20 @@ def filter_by_context(
     3. Hierarchy Filter (Descendants: candidate matches descendant class parentName)
     """
     probable_kind = ref.get("probableKind")
-    
 
-    if len(candidates) <= 1:
+    if len(candidates) <= 1 and not has_parent:
         return candidates, None
 
-
-    # [PHASE 2] Skip context filter for variable instantiations (parent is null, variableName exists)
-    if ref.get("parent") is None and ref.get("variableName"):
-        return candidates, None
-
-    # Resolve parent ID to raw text (parent is a UUID, not a name)
-    parent_id = ref.get("parent")
-    term_parent = ""
-    if parent_id:
-        parent_ref = doc_refs_by_id.get(parent_id)
-        if parent_ref:
-            raw_parent = parent_ref.get("rawText", "")
-            # Base name only to handle callables (e.g. client.auth() -> auth)
-            term_parent = raw_parent.split('(')[0].strip()
-    
     if probable_kind not in ("accessor", "property", "callable", "unknown"):
         return candidates, None
 
+    if ref.get("packageURIs"):
+        return candidates, None
+
     ctx = ref.get("context", {})
-    imm_ids = set(ctx.get("immediate", []))
-    loc_ids = set(ctx.get("local", [])) - imm_ids
-    glob_ids = set(ctx.get("global", [])) - imm_ids - loc_ids
+    imm_ids = ctx.get("immediate", [])
+    loc_ids = ctx.get("local", [])
+    glob_ids = ctx.get("global", [])
 
     # We evaluate context spheres in order of proximity, fully interleaved
     context_spheres = [
@@ -72,6 +62,13 @@ def filter_by_context(
         loc_ids,
         glob_ids
     ]
+
+    count = 0
+    # if count < 1 and ref.get('rawText').split("(")[0].strip() in 'compile' and ref.get('lineStart') == 689:
+    #         print(ref)
+    #         count += 1
+
+    target_package_length: int | None = None
 
     for c_ids in context_spheres:
         if not c_ids: continue
@@ -81,10 +78,11 @@ def filter_by_context(
         # trivial O(N) list-extend — all entity filtering was done once in
         # resolver.py before the main loop.  The fallback O(N×M) scan is
         # kept so the function still works if called without the index.
-        context_entities = []
+        context_entities: dict[str, list] = {}
+
         if cid_to_context_entities is not None:
             for cid in c_ids:
-                context_entities.extend(cid_to_context_entities.get(cid, []))
+                context_entities.setdefault(cid, []).extend(cid_to_context_entities.get(cid, []))
         else:
             # Fallback: original O(N×M) scan (used when index is not provided)
             for cid in c_ids:
@@ -112,110 +110,114 @@ def filter_by_context(
                         reexport_match = any(pkg and any(pkg in uri for uri in ref_package_uris) for pkg in re_exported_from)
                         if not primary_match and not reexport_match:
                             continue
-                    context_entities.append(entity)
-        
-        # 1. Context Filter (Matches Context Class directly)
-        for entity in context_entities:
-            associated_type = entity.get("associatedType")
-            if not associated_type: continue
-            matched = [c for c in candidates if c.parent_name == associated_type]
-            if matched: return matched, "context_direct"
+                    context_entities.setdefault(cid, []).append(entity)
 
+        # if count < 1 and ref.get('rawText').split("(")[0].strip() == 'messages' and ref.get('lineStart') == 186:
+        #     print(context_entities)
+        #     count += 1
+
+        matched = []
+        direct_filter = False
+        ancestor_filter = False
+        # 1. Context Filter (Matches Context Class directly)
+        for cid, entities in context_entities.items():
+            if direct_filter:
+                break # Proceed to the ancestor filter
+            for entity in entities:
+                associated_types = entity.get("associatedType")
+                if not target_package_length:
+                    similar_entity_packages = [e.get('packageURI') for e in entities if e.get('name') == entity.get('name')]
+                # if ref.get('rawText').split("(")[0].strip() == 'messages' and ref.get('lineStart') == 186:
+                #         ctx_ref_name = doc_refs_by_id[cid].get('rawText').split("(")[0]
+                #         print(entity, similar_entity_packages, (cid, ctx_ref_name))
+                #         count += 1
+                for assoc_type in associated_types:
+                    new_matched = [
+                        c for c in candidates
+                        if c.parent_name == assoc_type and c.package_uri in similar_entity_packages
+                        or (probable_kind == 'unknown' and ref.get('extractionSource') == 'inline_code' and c.entity_type == 'function') # [might overfit, prevent filtering out functions]
+                    ]
+
+                    # if ref.get('rawText') == 'wrapToolCall' and ref.get('lineStart') == 70:
+                    #     print(new_matched)
+
+                    if target_package_length and matched:
+                        new_matched = [
+                            nm for nm in new_matched
+                            if nm.package_uri not in [m.package_uri for m in matched]
+                        ]
+                    
+                    matched.extend(new_matched)
+
+                    matched_without_func = [m for m in matched if m.entity_type != 'function']
+                    
+                    if matched_without_func:
+                        direct_filter = True
+                        target_package_length = len(set(similar_entity_packages))
+                        context_ref_packages_length = len(doc_refs_by_id.get(cid).get('packageURIs'))
+                        if target_package_length < context_ref_packages_length and len(set(matched)) < target_package_length:
+                            # if ref.get('rawText').split("(")[0].strip() == 'toolCalls' and ref.get('lineStart') == 27 and ref.get('filePath') == '/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx':
+                            #     print("new:", set(matched))
+                            break
+                        # if ref.get('rawText').split("(")[0].strip() == 'messages' and ref.get('lineStart') == 186:
+                        #         ctx_ref_name = doc_refs_by_id[cid].get('rawText').split("(")[0]
+                        #         print("new:", entities, set(matched), similar_entity_packages, (cid, ctx_ref_name))
+                        return list(set(matched)),  "context_direct"
+
+        # if ref.get('rawText').split("(")[0].strip() == 'toolCalls' and ref.get('lineStart') == 27 and ref.get('filePath') == '/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx':
+        #                 print(matched)
         # 2. Context Hierarchy Filter (Ancestors of the Class)
-        for entity in context_entities:
-            for ancestor in entity.get("inheritanceChain", []):
-                matched = [c for c in candidates if c.parent_name == ancestor]
-                if matched: return matched, "context_ancestor"
+        for cid, entities in context_entities.items():
+            if ancestor_filter:
+                return list(set(matched)), "context_ancestor"
+            for entity in entities:
+                for ancestor in entity.get("inheritanceChain", []):
+                    # if ref.get('rawText').split("(")[0].strip() in 'invoke' and ref.get('lineStart') == 578:
+                    #         print("Ancestor:", cid, ancestor, entities)
+
+                    if matched and entity.get('name') in [m.name for m in matched]:
+                        continue
+
+                    new_matched = [c for c in candidates if c.parent_name == ancestor]
+                   
+                    if new_matched: 
+                        matched.extend(new_matched)
+                        # if ref.get('rawText').split("(")[0].strip() == 'value' and ref.get('lineStart') == 172:
+                        #     ctx_ref_name = doc_refs_by_id[cid].get('rawText').split("(")[0]
+                        #     print("Messages:", entity, matched, (cid, ctx_ref_name))
+                        ancestor_filter = True
+                        target_package_length = len(similar_entity_packages)
+                        if len(set(matched)) < target_package_length:
+                            break
+                        return list(set(matched)), "context_ancestor"
 
         # 3. Context Hierarchy Filter (Descendants of the Class).
         # Uses the pre-computed class_to_descendants index (O(1)) instead of
         # scanning all entities (O(M)) for every context entity.
-        for entity in context_entities:
-            associated_type = entity.get("associatedType")
-            if not associated_type:
-                continue
-            if class_to_descendants is not None:
-                descendants = class_to_descendants.get(associated_type, [])
-            else:
-                # Fallback: original O(M) scan
-                descendants = [
-                    e.get("name") for e in all_entities_map.values()
-                    if e.get("type") == "class" and associated_type in e.get("inheritanceChain", [])
-                ]
-            for desc_name in descendants:
-                matched = [c for c in candidates if c.parent_name == desc_name]
-                if matched:
-                    return matched, "context_descendant"
+        for cid, entities in context_entities.items():
+            for entity in entities:
+                associated_types = entity.get("associatedType")
+                if not associated_types or not isinstance(associated_types, list):
+                    continue
+                for assoc_type in associated_types:
+                    if class_to_descendants is not None:
+                        descendants = class_to_descendants.get(assoc_type, [])
 
-    # 4. Fallback: Context Name Similarity
-    # Handles two cases the exact context filters (1-3) can't resolve:
-    # a) Nested accessor fields in code chains (e.g. client.auth.invoke() — matches
-    #    "auth" to parent class "AuthClient" via substring similarity or accessor signature)
-    # b) Misspelled/ambiguous class names in docs (e.g. Ketchen.list() vs Kitchen.list())
-    # ranked = []
-    # max_score = 0.0
+                    else:
+                        # Fallback: original O(M) scan
+                        descendants = [
+                            e.get("name") for e in all_entities_map.values()
+                            if e.get("type") == "class" and assoc_type in e.get("inheritanceChain", [])
+                        ]
+                    for desc_name in descendants:
+                        matched.extend([c for c in candidates if c.parent_name == desc_name])
+                        if matched:
+                            # if ref.get('rawText').split("(")[0].strip() == 'tool_calls' and ref.get('lineStart') == 154:
+                            #     ctx_ref_name = doc_refs_by_id[cid].get('rawText').split("(")[0]
+                            #     print("new:", entities, set(matched), (cid, ctx_ref_name))
+                            context_entity_package_match = [m for m in matched if entity.get('candidatePackages') and m.package_uri in entity.get('candidatePackages')] # [might overfit]
+                            matched = context_entity_package_match if len(context_entity_package_match) else matched
+                            return list(set(matched)), "context_descendant"
 
-    # # Pre-compute: build a set of class names that an accessor named `term_parent`
-    # # provides access to (via its signature field).
-    # # Multiple classes can have same-named accessor fields pointing to different classes.
-    # # e.g. accessor "auth" on SupabaseClient has associatedType "AuthClient"
-    # #      → candidates whose parent_name == "AuthClient" get score 1.0
-    # accessor_target_classes: set[str] = set()
-    # if term_parent:
-    #     for e in all_entities_map.values():
-    #         if e.get("type") == "accessor" and e.get("name") == term_parent:
-    #             # Use associatedType (class name) instead of raw signature
-    #             assoc = e.get("associatedType")
-    #             if assoc:
-    #                 accessor_target_classes.add(assoc)
-
-    # for c in candidates:
-    #     if not c.parent_name: continue
-
-    #     # Type-based resolution: the accessor named term_parent points to c's parent class
-    #     # e.g. term_parent="auth", c.parent_name="AuthClient" → accessor "auth" has sig "AuthClient"
-    #     if c.parent_name in accessor_target_classes:
-    #         score = 1.0
-    #     else:
-    #         # Compute similarity against the parent class name
-    #         score = _compute_name_similarity(term_parent, c.parent_name)
-
-    #     # Also compute similarity against the parent's aliases (e.g. "auth" matches alias "AuthClient")
-    #     # Scope by filePath first to avoid cross-language ambiguity, then fall back to name-only
-    #     parent_entity = next(
-    #         (e for e in all_entities_map.values()
-    #          if e.get("name") == c.parent_name and e.get("type") == "class"
-    #          and e.get("filePath") == c.file_path),
-    #         None
-    #     )
-    #     if not parent_entity:
-    #         # Fallback: match by name only (cross-file parent)
-    #         parent_entity = next(
-    #             (e for e in all_entities_map.values()
-    #              if e.get("name") == c.parent_name and e.get("type") == "class"),
-    #             None
-    #         )
-    #     if parent_entity:
-    #         for alias in parent_entity.get("aliases", []):
-    #             alias_score = _compute_name_similarity(term_parent, alias)
-    #             score = max(score, alias_score)
-
-    #     if score > 0:
-    #         ranked.append((score, c))
-    #         max_score = max(max_score, score)
-
-    # if probable_kind == "callable":
-    #     if max_score > 0:
-    #         return [c for score, c in ranked if score == max_score], "context_similarity"
-    #     else:
-    #         # Elimination rule: zero matching parentNames across potential candidates.
-    #         # We assume it's a global function (which has no parent_name).
-    #         global_funcs = [c for c in candidates if not c.parent_name]
-    #         if global_funcs: return global_funcs, "context_similarity"
-    #         return [], "context_similarity" # eliminate all entirely
-    # # Eliminate candidates with a score less than the computed max_score        
-    # elif probable_kind == "accessor":
-    #     if max_score > 0:
-    #         return [c for score, c in ranked if score == max_score], "context_similarity"
 
     return candidates, None

@@ -26,7 +26,7 @@ from app.scanner.package_resolver import build_package_map, get_package_uri
 from app.constants import LANGUAGE_MAPPING
 from app.doc_extraction.post_processing import refine_context_references
 from app.doc_extraction.post_processing import resolve_cross_page_variables
-from app.doc_extraction.post_processing import resolve_inline_package_uris
+from app.doc_extraction.post_processing import resolve_inline_package_uris, reverse_no_package_type_labels
 from app.doc_extraction.post_processing import extract_page_languages
 from app.doc_extraction.post_processing import filter_external_package_references
 from app.extraction.post_processing import process_aliases_and_reexports
@@ -204,8 +204,13 @@ async def main():
     if inline_enriched > 0:
         print(f"  Enriched {inline_enriched} inline references with packageURIs.")
 
+    # ====================================================================
+    # Step 3.8 Reverse Function Parameters Type-like Refs without Package
+    # ====================================================================
+    reverse_no_package_type_labels(doc_refs, entities)
+
     # ============================================================
-    # Step 3.8: External Package Filter
+    # Step 3.9: External Package Filter
     # ============================================================
     print("\nStep 3.8: Filtering references by project package URIs...")
     before_filter_count = len(doc_refs)
@@ -214,23 +219,26 @@ async def main():
     if before_filter_count != after_filter_count:
         print(f"  Filtered out {before_filter_count - after_filter_count} external package reference(s). Remaining: {after_filter_count}")
 
+
     # ============================================================
-    # Step 3.9: Context Refinement
+    # Step 4: Context Refinement
     # ============================================================
     print("\nStep 3.5: Refining context references...")
     refine_context_references(doc_refs)
     print("  Context spheres deduplicated and normalized.")
 
-
     print(f"\nStep 4: Resolving references...")
     results = await resolve_doc_references(doc_refs, entities, languages=languages, use_llm_fallback=False)
-    
+
+    doc_refs_by_id = {ref.get("_id"): ref for ref in doc_refs if ref.get("_id")}
+
     # Save detailed JSON results
     # We need to convert ResolvedLink dataclasses to dicts for JSON
     output_data = []
     for i, r in enumerate(results):
         # Find the original doc reference for linking (use index to handle duplicate rawText)
-        orig_ref = doc_refs[i].copy()
+        orig_ref = doc_refs_by_id[r.doc_ref_id].copy()
+        # orig_ref = doc_refs[i].copy()
         
         # Remove large fields to save space as requested
         if "context" in orig_ref:
@@ -292,7 +300,7 @@ async def main():
             ctx = c_ref["context"].copy()
             for key in ["immediate", "local", "global"]:
                 if key in ctx:
-                    ctx[key] = [id_to_text.get(tid, tid) for tid in ctx[key]]
+                    ctx[key] = [(id_to_text.get(tid, tid), tid) for tid in ctx[key]]
             c_ref["context"] = ctx
             
         if "parent" in c_ref and c_ref["parent"]:
@@ -380,11 +388,19 @@ async def main():
         if result.returncode != 0:
             # Log the full detailed output locally to test_failures.log
             log_path = Path("test_failures.log")
-            with open(log_path, "w") as lf:
-                lf.write(result.stdout)
-                if result.stderr:
-                    lf.write("\n=== STDERR ===\n")
-                    lf.write(result.stderr)
+            try:
+                with open(log_path, "w") as lf:
+                    lf.write(result.stdout)
+                    if result.stderr:
+                        lf.write("\n=== STDERR ===\n")
+                        lf.write(result.stderr)
+            except OSError:
+                log_path = Path("/tmp/test_failures.log")
+                with open(log_path, "w") as lf:
+                    lf.write(result.stdout)
+                    if result.stderr:
+                        lf.write("\n=== STDERR ===\n")
+                        lf.write(result.stderr)
             
             # Print a concise summary instead of spamming 900+ lines of JSON
             summary_lines = []
@@ -407,11 +423,19 @@ async def main():
         if result.returncode != 0:
             # Log the full detailed output locally to test_failures.log
             log_path = Path("test_failures.log")
-            with open(log_path, "w") as lf:
-                lf.write(result.stdout)
-                if result.stderr:
-                    lf.write("\n=== STDERR ===\n")
-                    lf.write(result.stderr)
+            try:
+                with open(log_path, "w") as lf:
+                    lf.write(result.stdout)
+                    if result.stderr:
+                        lf.write("\n=== STDERR ===\n")
+                        lf.write(result.stderr)
+            except OSError:
+                log_path = Path("/tmp/test_failures.log")
+                with open(log_path, "w") as lf:
+                    lf.write(result.stdout)
+                    if result.stderr:
+                        lf.write("\n=== STDERR ===\n")
+                        lf.write(result.stderr)
             
             # Print a concise summary instead of spamming JSON lines
             summary_lines = []
