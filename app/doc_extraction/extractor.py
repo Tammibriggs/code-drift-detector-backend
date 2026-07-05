@@ -11,7 +11,6 @@ import uuid
 from typing import Iterator, List, Dict, Any, Optional, Tuple, Set
 from app.doc_extraction.classifier import classify_term
 from app.constants import LANGUAGE_MAPPING, AST_SUPPORTED_LANGUAGES, SUPPORTED_LANGUAGES, FRAMEWORK_MAPPING
-from app.doc_extraction.builtin_filter import filter_builtin_references
 
 # --- Regex patterns for extracting code-like terms from Markdown ---
 
@@ -286,6 +285,11 @@ def _get_framework(tags: Optional[List[str]]) -> Optional[str]:
             return t.lower()
     return None
 
+def _get_first_tag(tags: Optional[List[str]]) -> Optional[str]:
+    if not tags:
+        return None
+    return tags[0].lower()
+
 def split_chain(text: str) -> List[str]:
     """Split dot-separated string into components, respecting parentheses.
 
@@ -326,21 +330,32 @@ def split_chain(text: str) -> List[str]:
 
     return parts
 
-def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None) -> Optional[DocRefDict]:
+def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None, char_start: Optional[int] = None, char_end: Optional[int] = None) -> Optional[DocRefDict]:
     if imported_names is None: imported_names = {}
-    raw_text = _normalize_term(raw_text) 
+    original_raw_text = raw_text
+    raw_text = _normalize_term(raw_text)
     if (raw_text, line_offset) in seen or _is_noise_term(raw_text):
         return None
     seen.add((raw_text, line_offset))
     term_id = uuid.uuid4().hex
-    base_raw = raw_text.split('(')[0]
+    base_raw = raw_text.split('(')[0]  
+
+    # For callable terms (e.g. useStream({...})), trim charEnd to just the
+    # function name — excluding the opening paren and its parameters — so
+    # that the highlight only covers the name, not the full call expression.
+    if char_start is not None and char_end is not None and "(" in original_raw_text:
+        paren_pos = original_raw_text.index("(")
+        char_end = char_start + paren_pos
+
     return {
         "_id": term_id,
         "rawText": raw_text,
-        "extractionSource": extraction_source,
+        "extractionSource": extraction_source,  
         "sectionHeading": section_heading,
         "lineStart": line_offset,
         "lineEnd": line_offset,
+        "charStart": char_start,
+        "charEnd": char_end,
         "probableKind": classify_term(raw_text),
         "parent": None,
         "rootParentId": None,
@@ -355,12 +370,18 @@ def _emit_base(raw_text: str, line_offset: int, section_heading: Optional[str], 
         "typeAnnotation": None,
         "callbackParamScope": None,
         "functionParamScope": None,
-        "is_last": True,
+        "isLast": True,
     }
 
-def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None, dedup_key_offset: int = None,) -> List[DocRefDict]:
+def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optional[str], surrounding_text: str, extraction_source: str, seen: set, imported_names: dict = None, dedup_key_offset: int = None, char_start: Optional[int] = None) -> List[DocRefDict]:
     """Splits a member access string into multiple terms forming a term list."""
     if imported_names is None: imported_names = {}
+    # Keep the pre-normalization text around for offset lookups. Normalization
+    # (bracket stripping, $ prefix removal) can shorten the string, and finding
+    # parts in the *normalized* text while anchoring offsets to the *original*
+    # source range causes drift for any part after a stripped segment (e.g. the
+    # numeric index in `cp.tasks?.[0]?.name`) -- producing wrong/partial highlights.
+    raw_chain_text = chain_text
     chain_text = _normalize_term(chain_text)
     dedup_key = dedup_key_offset if dedup_key_offset is not None else line_offset
     if (chain_text, dedup_key) in seen:
@@ -369,24 +390,23 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
     refs = []
     parent_id = None
     chain_ids = []
-    
-    # firstSegment is only set for dot-chain terms, not single terms
+
     first_segment = parts[0] if len(parts) > 1 else None
 
-    # Filter out pure noise parts, but don't mark seen for individual string splits unless they're alone
+    current_search_idx = 0
+
     for i, part in enumerate(parts):
-        if not part or _is_noise_term(part): 
+        if not part or _is_noise_term(part):
             continue
-            
+
         is_last = (i == len(parts) - 1)
         term_id = uuid.uuid4().hex
         chain_ids.append(term_id)
 
-        # Determine probableKind based on position in chain
         if "(" in part:
             kind = "callable"
         elif i == 0 and part[0].islower():
-            kind = "unknown" # Potentially a variable to be resolved
+            kind = "unknown"
         elif i > 0 and not is_last:
             kind = "accessor"
         elif is_last and i > 0:
@@ -395,7 +415,19 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             kind = classify_term(part)
 
         base_part = part.split('(')[0]
-        
+
+        part_char_start = None
+        part_char_end = None
+        if char_start is not None:
+            # Search in the RAW (pre-normalization) text so the found index lines
+            # up with char_start's coordinate system.
+            part_idx = raw_chain_text.find(part, current_search_idx)
+            if part_idx != -1:
+                part_char_start = char_start + part_idx
+                highlight_len = len(base_part) if "(" in part else len(part)
+                part_char_end = part_char_start + highlight_len
+                current_search_idx = part_idx + len(part)
+
         ref = {
             "_id": term_id,
             "rawText": part,
@@ -403,6 +435,8 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             "sectionHeading": section_heading,
             "lineStart": line_offset,
             "lineEnd": line_offset,
+            "charStart": part_char_start,
+            "charEnd": part_char_end,
             "probableKind": kind,
             "parent": parent_id,
             "rootParentId": None,
@@ -417,7 +451,7 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
             "typeAnnotation": None,
             "callbackParamScope": None,
             "functionParamScope": None,
-            "is_last": is_last,
+            "isLast": is_last,
         }
         parent_id = term_id
         refs.append(ref)
@@ -429,7 +463,6 @@ def _emit_term_chain(chain_text: str, line_offset: int, section_heading: Optiona
     for i, ref in enumerate(refs):
         ref["context"]["immediate"] = [chain_ids[j] for j in range(i - 1, -1, -1)]
 
-    # Mark the full chain text as seen to avoid duplicate entire chains
     dedup_key = dedup_key_offset if dedup_key_offset is not None else line_offset
     seen.add((chain_text, dedup_key))
     return refs
@@ -442,6 +475,7 @@ def _extract_inline_call_args(
     surrounding_text: str,
     seen: set,
     imported_names: dict = None,
+    term_char_start: Optional[int] = None,
 ) -> List[DocRefDict]:
     """
     For an inline callable term like `toThreadMessages(stream.messages)`,
@@ -483,23 +517,35 @@ def _extract_inline_call_args(
         args.append("".join(current).strip())
 
     refs: List[DocRefDict] = []
+    current_search_idx = paren_idx + 1
+
     for arg in args:
         if not arg or not _is_valid_code_term(arg):
             # Skip literals, empty strings, or non-identifier tokens
             continue
+
+        arg_char_start = None
+        if term_char_start is not None:
+            arg_idx = term.find(arg, current_search_idx)
+            if arg_idx != -1:
+                arg_char_start = term_char_start + arg_idx
+                current_search_idx = arg_idx + len(arg)
+
         if "." in arg:
             # Dot-chain argument (e.g. stream.messages) — emit all chain parts
             refs.extend(
                 _emit_term_chain(
                     arg, line_offset, section_heading, surrounding_text,
-                    "inline_code", seen, imported_names
+                    "inline_code", seen, imported_names, char_start=arg_char_start
                 )
             )
         else:
             # Plain identifier argument — emit a single base ref
             ref = _emit_base(
                 arg, line_offset, section_heading, surrounding_text,
-                "inline_code", seen, imported_names
+                "inline_code", seen, imported_names,
+                char_start=arg_char_start,
+                char_end=(arg_char_start + len(arg) if arg_char_start is not None else None)
             )
             if ref:
                 refs.append(ref)
@@ -1259,14 +1305,18 @@ def _apply_callback_param_labels(
         if ref_line_in_block < 0:
             ref_line_in_block = 0
 
-        # Look up byte offset using the pre-computed line offsets
-        ref_byte_approx = line_byte_offsets[min(ref_line_in_block, len(lines))]
+        line_idx = min(ref_line_in_block, len(lines) - 1)
+        line_start_byte = line_byte_offsets[line_idx]
+        line_end_byte = line_byte_offsets[line_idx + 1] if line_idx + 1 < len(line_byte_offsets) else line_start_byte + len(lines[line_idx])
 
         # Check each scope to see if this ref falls within a callback body
         # and its candidate name matches a callback parameter.
         # scope["params"] is a dict: {param_name: type_annotation_or_None}
         for scope in sorted(call_scopes, key=lambda s: s["bodyEndByte"] - s["bodyStartByte"]):
-            if (scope["bodyStartByte"] <= ref_byte_approx < scope["bodyEndByte"]
+            # Overlap check instead of point-containment: robust when the ref sits
+            # on the same physical line as the body's opening byte.
+            if (scope["bodyStartByte"] < line_end_byte
+                    and scope["bodyEndByte"] > line_start_byte
                     and candidate_name in scope["params"]):
                 type_annotation = scope["params"][candidate_name]
                 if scope["kind"] == 'callback':
@@ -1276,18 +1326,14 @@ def _apply_callback_param_labels(
                         "params": sorted(scope["params"].keys()),
                     }
                 else:
-                     ref["functionParamScope"] = {
+                    ref["functionParamScope"] = {
                         "functionName": scope["callName"],
                         "params": sorted(scope["params"].keys()),
                     }
-                # If the parameter has a type annotation, replace the ref's rawText
-                # with the type name and update probableKind to type_like. This lets
-                # the resolver and resolve_inline_package_uris handle it as a known type
-                # rather than an unknown variable name.
                 if type_annotation:
                     ref["rawText"] = type_annotation
                     ref["probableKind"] = "type_like"
-                break  # Use the innermost matching scope (first match)
+                break
 
 
 def _extract_code_block_with_ast(
@@ -1298,6 +1344,7 @@ def _extract_code_block_with_ast(
     surrounding_text: str,
     code_block_tags: Optional[List[str]] = None,
     defined_entities: Optional[Dict[str, str]] = None,
+    block_char_offset: Optional[int] = None,
 ) -> Iterator[DocRefDict]:
     if defined_entities is None:
         defined_entities = {}
@@ -1309,10 +1356,12 @@ def _extract_code_block_with_ast(
             if inner_code.strip():
                 # Calculate line offset for inner code
                 inner_start_line = code_body[:match.start(1)].count('\n')
+                inner_char_offset = (block_char_offset + match.start(1)) if block_char_offset is not None else None
                 # Recurse as pure TypeScript
                 yield from _extract_code_block_with_ast(
                     inner_code, "typescript", line_offset + inner_start_line,
-                    section_heading, surrounding_text, defined_entities=defined_entities
+                    section_heading, surrounding_text, defined_entities=defined_entities,
+                    block_char_offset=inner_char_offset
                 )
         # Strip script tags to avoid double processing in the main AST walk
         code_body = RE_SCRIPT.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)), code_body)
@@ -1337,10 +1386,15 @@ def _extract_code_block_with_ast(
     for name, pkg_uri, start_byte in import_nodes:
         row = source_bytes[:start_byte].count(b'\n')
         term_line = line_offset + row
+        char_start = None
+        char_end = None
+        if block_char_offset is not None:
+            char_start = block_char_offset + len(source_bytes[:start_byte].decode("utf-8", errors="replace"))
+            char_end = char_start + len(name)
         # Use the specific pkg_uri from the import tuple directly, rather than
         # looking up imported_names[name], which would be overwritten if the same
         # name is imported from multiple packages (e.g. useStream from react/vue/svelte/angular).
-        ref = _emit_base(name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+        ref = _emit_base(name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names, char_start=char_start, char_end=char_end)
         if ref:
             ref["packageURIs"] = [pkg_uri]
             yield ref
@@ -1368,6 +1422,13 @@ def _extract_code_block_with_ast(
 
     def _node_text(node) -> str:
         return source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
+
+    def _get_node_char_range(n) -> Tuple[Optional[int], Optional[int]]:
+        if block_char_offset is None or n is None:
+            return None, None
+        char_start = block_char_offset + len(source_bytes[:n.start_byte].decode("utf-8", errors="replace"))
+        char_end = block_char_offset + len(source_bytes[:n.end_byte].decode("utf-8", errors="replace"))
+        return char_start, char_end
 
     def _find_new_expr_in_chain(node):
         """Recursively find a new_expression at the root of a call/member chain.
@@ -1406,7 +1467,8 @@ def _extract_code_block_with_ast(
             if constructor_node:
                 class_name = _node_text(constructor_node)
                 term_line = line_offset + new_node.start_point[0]
-                ref = _emit_base(class_name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                c_start, c_end = _get_node_char_range(constructor_node)
+                ref = _emit_base(class_name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names, char_start=c_start, char_end=c_end)
                 if ref:
                     # Find assignment left side
                     parent_node = new_node.parent
@@ -1453,6 +1515,7 @@ def _extract_code_block_with_ast(
                 # multi-level method chain, so it can be wired as the parent of the first
                 # chained method after _emit_term_chain builds the rest of the refs.
                 captured_new_ref = None
+                deep_new_expr = None
 
                 if func_node:
                     func_text = _node_text(func_node)
@@ -1483,7 +1546,8 @@ def _extract_code_block_with_ast(
                                 else:
                                     clean_call = f"{prop_text}()"
                                 term_line = line_offset + node.start_point[0]
-                                refs = _emit_term_chain(clean_call, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                                prop_char_start, _ = _get_node_char_range(prop_child)
+                                refs = _emit_term_chain(clean_call, term_line, section_heading, surrounding_text, "code_block", seen, imported_names, char_start=prop_char_start)
                                 if refs and new_ref:
                                     # Wire the constructor as the true root of the method chain
                                     refs[0]["parent"] = new_ref["_id"]
@@ -1543,8 +1607,13 @@ def _extract_code_block_with_ast(
                          clean_call = f"{func_text}()"
 
                     term_line = line_offset + node.start_point[0]
+                    c_start, _ = _get_node_char_range(func_node)
+                    if c_start is not None and deep_new_expr is not None:
+                        func_text_raw = _node_text(func_node)
+                        if func_text_raw.startswith(new_expr_text):
+                            c_start += len(new_expr_text) + (len(func_text_raw[len(new_expr_text):]) - len(func_text))
                     # Use _emit_term_chain which splits the sequence automatically
-                    refs = _emit_term_chain(clean_call, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                    refs = _emit_term_chain(clean_call, term_line, section_heading, surrounding_text, "code_block", seen, imported_names, char_start=c_start)
                     if refs:
                         parent_node = node.parent
                         if parent_node and parent_node.type == "await_expression":
@@ -1626,7 +1695,8 @@ def _extract_code_block_with_ast(
                         if prop_child:
                             prop_text = _node_text(prop_child)
                             term_line = line_offset + prop_child.start_point[0]
-                            ref = _emit_base(prop_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                            prop_char_start, prop_char_end = _get_node_char_range(prop_child)
+                            ref = _emit_base(prop_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names, char_start=prop_char_start, char_end=prop_char_end)
                             if ref: yield ref
                         visited.add(node.id)
                         # Mark only the non-parenthesized parts visited so obj_child is still processed
@@ -1637,7 +1707,8 @@ def _extract_code_block_with_ast(
                     else:
                         chain_text = _node_text(node)
                         term_line = line_offset + node.start_point[0]
-                        for ref in _emit_term_chain(chain_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names):
+                        c_start, _ = _get_node_char_range(node)
+                        for ref in _emit_term_chain(chain_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names, char_start=c_start):
                             yield ref
                 _mark_subtree_visited(node, visited)
                 continue
@@ -1654,7 +1725,8 @@ def _extract_code_block_with_ast(
                             type_name = _node_text(child)
                             if type_name and type_name[0].isupper() and not _is_noise_term(type_name):
                                 term_line = line_offset + child.start_point[0]
-                                ref = _emit_base(type_name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                                c_start, c_end = _get_node_char_range(child)
+                                ref = _emit_base(type_name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names, char_start=c_start, char_end=c_end)
                                 if ref: yield ref
                         else:
                             stack.append(child)
@@ -1667,7 +1739,16 @@ def _extract_code_block_with_ast(
                 base_type = base_type.rstrip("[]")
                 if base_type and base_type[0].isupper():
                     term_line = line_offset + node.start_point[0]
-                    ref = _emit_base(base_type, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                    # Since base_type could have stripped ": " or "[]", let's find base_type within the node text or just use node's char range:
+                    c_start, c_end = _get_node_char_range(node)
+                    if c_start is not None:
+                        # Find base_type in node text to get exact offset
+                        node_text = _node_text(node)
+                        offset = node_text.find(base_type)
+                        if offset != -1:
+                            c_start += offset
+                            c_end = c_start + len(base_type)
+                    ref = _emit_base(base_type, term_line, section_heading, surrounding_text, "code_block", seen, imported_names, char_start=c_start, char_end=c_end)
                     if ref: yield ref
                 # Always descend into type nodes to find nested type_identifiers
                 for child in reversed(node.children):
@@ -1705,7 +1786,10 @@ def _extract_code_block_with_ast(
                         deco_text = _node_text(child).split("(")[0].strip()
                         if deco_text and not _is_noise_term(deco_text):
                             term_line = line_offset + node.start_point[0]
-                            ref = _emit_base(deco_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                            c_start, c_end = _get_node_char_range(child)
+                            if c_start is not None:
+                                c_end = c_start + len(deco_text)
+                            ref = _emit_base(deco_text, term_line, section_heading, surrounding_text, "code_block", seen, imported_names, char_start=c_start, char_end=c_end)
                             if ref:
                                 ref["probableKind"] = "callable"
                                 yield ref
@@ -1733,7 +1817,8 @@ def _extract_code_block_with_ast(
                         type_name = _node_text(child)
                         if type_name and type_name[0].isupper() and not _is_noise_term(type_name):
                             term_line = line_offset + child.start_point[0]
-                            ref = _emit_base(type_name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                            c_start, c_end = _get_node_char_range(child)
+                            ref = _emit_base(type_name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names, char_start=c_start, char_end=c_end)
                             if ref: yield ref
                     else:
                         # Recurse into nested types (e.g. type_parameter contains more `type` nodes)
@@ -1746,7 +1831,8 @@ def _extract_code_block_with_ast(
                         name = _node_text(child)
                         if name and name[0].isupper() and not _is_noise_term(name):
                             term_line = line_offset + child.start_point[0]
-                            ref = _emit_base(name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names)
+                            c_start, c_end = _get_node_char_range(child)
+                            ref = _emit_base(name, term_line, section_heading, surrounding_text, "code_block", seen, imported_names, char_start=c_start, char_end=c_end)
                             if ref: yield ref
                     else:
                         stack.append(child)
@@ -1883,6 +1969,7 @@ def _extract_code_block_with_regex(
     code_body: str, language: str, line_offset: int, section_heading: Optional[str], surrounding_text: str,
     code_block_tags: Optional[List[str]] = None,
     defined_entities: Optional[Dict[str, str]] = None,
+    block_char_offset: Optional[int] = None,
 ) -> Iterator[DocRefDict]:
     if defined_entities is None:
         defined_entities = {}
@@ -1917,7 +2004,8 @@ def _extract_code_block_with_regex(
         paren_end = code_body.find(")", match.end())
         full_call = code_body[match.start():paren_end + 1] if paren_end != -1 else f"{term}()"
         term_line = line_offset + code_body[:match.start()].count("\n")
-        for ref in _emit_term_chain(full_call, term_line, section_heading, surrounding_text, "code_block", seen):
+        char_start = (block_char_offset + match.start()) if block_char_offset is not None else None
+        for ref in _emit_term_chain(full_call, term_line, section_heading, surrounding_text, "code_block", seen, char_start=char_start):
             yield ref
 
     type_pattern = re.compile(r"\b([A-Z][a-zA-Z0-9]+)\b")
@@ -1927,7 +2015,9 @@ def _extract_code_block_with_regex(
         if (term, term_line) in seen or _is_noise_term(term): continue
         rest = code_body[match.end():].lstrip()
         if rest and rest[0] == "(": continue
-        ref = _emit_base(term, term_line, section_heading, surrounding_text, "code_block", seen)
+        char_start = (block_char_offset + match.start()) if block_char_offset is not None else None
+        char_end = (char_start + len(term)) if char_start is not None else None
+        ref = _emit_base(term, term_line, section_heading, surrounding_text, "code_block", seen, char_start=char_start, char_end=char_end)
         if ref: yield ref
 
     accessor_pattern = re.compile(r"\b((?:[a-zA-Z_]\w*\.)+[a-zA-Z_]\w*)\b")
@@ -1937,7 +2027,8 @@ def _extract_code_block_with_regex(
         if (term, term_line) in seen or _is_noise_term(term): continue
         rest = code_body[match.end():].lstrip()
         if rest and rest[0] == "(": continue
-        for ref in _emit_term_chain(term, term_line, section_heading, surrounding_text, "code_block", seen):
+        char_start = (block_char_offset + match.start()) if block_char_offset is not None else None
+        for ref in _emit_term_chain(term, term_line, section_heading, surrounding_text, "code_block", seen, char_start=char_start):
             yield ref
 
     # yield from _extract_cli_from_code_block(code_body, line_offset, section_heading, surrounding_text, seen)
@@ -2137,8 +2228,9 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         if display_lang in ("typescript", "javascript"):
             display_lang = "typescript"
 
+        block_char_offset = match.start(2)
         extractor = _extract_code_block_with_ast if lang_canonical in AST_SUPPORTED_LANGUAGES else _extract_code_block_with_regex
-        for ref in extractor(code_body, lang_canonical, block_line + 1, section_heading, surrounding, code_block_tags=tokens, defined_entities=defined_on_page):
+        for ref in extractor(code_body, lang_canonical, block_line + 1, section_heading, surrounding, code_block_tags=tokens, defined_entities=defined_on_page, block_char_offset=block_char_offset):
             ref["codeBlockLanguage"] = display_lang
             ref["codeBlockTags"] = tokens
             seen_terms.add(ref["rawText"])  # Prevent inline dupes
@@ -2159,9 +2251,12 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             continue
 
         # Discard trailing brackets for type-like array annotations (e.g. BaseMessage[])
+        term_char_start = match.start(1) + (len(match.group(1)) - len(match.group(1).lstrip()))
+        term_char_end = term_char_start + len(term)
         if term and term[0].isupper():
             while term.endswith("[]"):
                 term = term[:-2]
+                term_char_end -= 2
 
         # Skip inline terms residing in a skip zone (after unsupported blocks)
         if _in_skip_zone(offset, skip_zones):
@@ -2183,7 +2278,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
                 break
 
         # General code term — use chain splitter
-        for ref in _emit_term_chain(term, line, section_heading, surrounding, "inline_code", seen_terms, dedup_key_offset=offset):
+        for ref in _emit_term_chain(term, line, section_heading, surrounding, "inline_code", seen_terms, dedup_key_offset=offset, char_start=term_char_start):
             if ref_lang:
                 ref["codeBlockLanguage"] = ref_lang
             all_refs.append(ref)
@@ -2191,7 +2286,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         # For inline callables, also emit refs for their arguments.
         # e.g. `toThreadMessages(stream.messages)` → also emit stream + messages.
         if "(" in term:
-            for ref in _extract_inline_call_args(term, line, section_heading, surrounding, seen_terms):
+            for ref in _extract_inline_call_args(term, line, section_heading, surrounding, seen_terms, term_char_start=term_char_start):
                 if ref_lang:
                     ref["codeBlockLanguage"] = ref_lang
                 all_refs.append(ref)
@@ -2430,6 +2525,7 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
         target_idx = r["extractionIndex"]
         r_lang = r.get("codeBlockLanguage")
         r_fw = _get_framework(r.get("codeBlockTags"))
+        r_first_tag = _get_first_tag(r.get("codeBlockTags"))
 
         def _is_lang_fw_compatible(tid: str) -> bool:
             """Return True if the candidate ref at tid is compatible with the
@@ -2455,14 +2551,42 @@ def extract_doc_references(content: str) -> Iterator[DocRefDict]:
             return True
 
         forward_siblings = forward_chain_map.get(r["_id"], set())
-
+        
         ref_parent = id_to_ref.get(r.get('parent'), {})
-        if  ref_parent.get('probableKind') not in ('accessor', 'callable'):
+        has_func_param_scope = (
+            (r.get('probableKind') == "type_like"
+                and r.get('functionParamScope')) 
+            or (ref_parent.get('probableKind') == "type_like"
+                and ref_parent.get('functionParamScope')
+            )
+        )
+
+        if  (r.get('probableKind') == 'unknown' or ref_parent.get('probableKind') == 'unknown' or has_func_param_scope) and r.get('extractionSource') == 'code_block' and r.get('firstSegment'):
+            # --- LOCAL ---
             local_tids = [tid for tid in local_map[sh] if tid != r["_id"] and _is_lang_fw_compatible(tid) and tid not in forward_siblings]
+
+            if local_tids and r_first_tag and len(r.get("codeBlockTags")) == 1:
+                local_tids_by_tag = [
+                    tid for tid in local_tids
+                    if _get_first_tag(id_to_ref.get(tid, {}).get("codeBlockTags")) == r_first_tag
+                ]
+                if local_tids_by_tag:
+                    local_tids = local_tids_by_tag
+
             local_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
             r["context"]["local"] = local_tids
 
+            # --- GLOBAL ---
             global_tids = [tid for tid in global_ids if tid != r["_id"] and _is_lang_fw_compatible(tid) and tid not in forward_siblings]
+
+            if global_tids and r_first_tag and len(r.get("codeBlockTags")) == 1:
+                global_tids_by_tag = [
+                    tid for tid in global_tids
+                    if _get_first_tag(id_to_ref.get(tid, {}).get("codeBlockTags")) == r_first_tag
+                ]
+                if global_tids_by_tag:
+                    global_tids = global_tids_by_tag
+
             global_tids.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
             r["context"]["global"] = global_tids
 

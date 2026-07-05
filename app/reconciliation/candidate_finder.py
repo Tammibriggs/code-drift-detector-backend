@@ -179,7 +179,7 @@ class CandidateFinder:
         cache_key = (base_name, code_block_language, package_uris_key, page_languages_key, extraction_source)
 
         if cache_key in self._candidate_cache:
-            # if base_name == 'compile' and line_start == 729:
+            # if base_name == 'before_agent' and line_start == 972:
             #     print(cache_key, list(self._candidate_cache[cache_key]), package_uris_key)
             return list(self._candidate_cache[cache_key])
 
@@ -246,6 +246,12 @@ class CandidateFinder:
             if eid not in seen_ids:
                 seen_ids.add(eid)
                 candidates.append(self._make_candidate(entity, "exact", 0))
+        
+        if ref_parent:
+            for c in candidates:
+                candidates = [
+                    c for c in candidates if c.entity_type != 'function'
+                ]
 
         # # --- Stage 2: Case-insensitive exact match ---
         # if not candidates:
@@ -270,24 +276,6 @@ class CandidateFinder:
         #             if eid not in seen_ids:
         #                 seen_ids.add(eid)
         #                 candidates.append(self._make_candidate(entity, "exact", 0))
-
-        # # --- Stage 3: Fuzzy match (only if exact match found 0 candidates) ---
-        # if not candidates and len(base_name) >= MIN_FUZZY_TERM_LENGTH:
-        #     norm_term = _normalize_name(base_name)
-        #     for norm_name in self._all_normalized:
-        #         dist = Levenshtein.distance(norm_term, norm_name)
-        #         if 0 < dist <= MAX_LEVENSHTEIN_DISTANCE:
-        #             original_names = self._normalized_to_names[norm_name]
-        #             for name in original_names:
-        #                 for entity in self._name_to_entities.get(name, []):
-        #                     if not _is_language_match(entity.get("language", "")):
-        #                         continue
-        #                     eid = str(entity["_id"])
-        #                     if eid not in seen_ids:
-        #                         seen_ids.add(eid)
-        #                         candidates.append(
-        #                             self._make_candidate(entity, "fuzzy", dist)
-        #                         )
 
         def matches_ref_package(candidate):
             return any(
@@ -317,11 +305,12 @@ class CandidateFinder:
                     if c.language not in primary_languages  # keep other languages as-is
                 ] + primary_matches
 
-        # if base_name == 'Root' and line_start == 235:
+        # if base_name == 'useStream' and line_start == 35:
         #     print('Exact:', exact_entities, 
         #     "Alias:", alias_entities, 
         #     "Candidate:", candidates, 
         #     "Packages:", package_uris)
+
 
         # Sort: exact before fuzzy, then by edit distance
         candidates.sort(key=lambda c: (0 if c.match_type == "exact" else 1, c.edit_distance))

@@ -4,6 +4,7 @@ __pycache__/
 build/
 dist/
 wheels/
+scratch/
 *.egg-info
 extract-test*.py
 freeapi-nodesdk-main
@@ -11,6 +12,7 @@ code_entities.json
 doc_references.json
 extracted_entities.json
 extracted_doc_refs.json
+extracted_doc_refs_view.json
 pipeline_report.txt
 evaluation_report.log
 RecoDoc-split.pdf

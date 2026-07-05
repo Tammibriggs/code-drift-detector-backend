@@ -47,9 +47,10 @@ async def health_check():
 
 
 if __name__ == "__main__":
-    uvicorn.run(
+     uvicorn.run(
         "main:app",
         host=settings.host,
         port=settings.port,
         reload=settings.env == "development",
+        # timeout_graceful_shutdown=5,  # seconds   
     )

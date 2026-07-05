@@ -1,16 +1,21 @@
 """
-Scan router — exposes endpoints for triggering and monitoring code entity scans.
-POST /scan/first-scan  — starts a background scan job
-GET  /scan/stream/{job_id} — SSE endpoint for real-time progress updates
+Scan router — exposes endpoints for triggering and executing code entity scans via Upstash QStash.
+POST /scan/execute — webhook target called by QStash to execute the scan
 """
 
 import asyncio
+from app.db.motor_client import get_db
+from app.scanner.orchestrator import _update_scan_status
 import json
-from fastapi import APIRouter, BackgroundTasks, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Request, Header, HTTPException, status
 from pydantic import BaseModel
-from app.scanner.orchestrator import create_scan_job, run_scan, scan_jobs
-
+from app.scanner.orchestrator import run_scan
+from app.config import settings
+from qstash import Receiver
+from qstash.errors import SignatureError
+from fastapi import BackgroundTasks
+import base64
+import json
 
 router = APIRouter()
 
@@ -30,95 +35,98 @@ class MappingPayload(BaseModel):
 
 
 class FirstScanRequest(BaseModel):
-    """Request body for POST /scan/first-scan."""
+    """Request body for QStash scan execution payload."""
     installationId: int
     projectId: str
     mappings: list[MappingPayload]
 
 
-@router.post("/first-scan")
-async def first_scan(body: FirstScanRequest, background_tasks: BackgroundTasks):
+receiver = Receiver(
+    current_signing_key=settings.qstash_current_signing_key,
+    next_signing_key=settings.qstash_next_signing_key,
+)
+
+# TODO: For production use a more scalable approach like Celery
+SCAN_SEMAPHORE = asyncio.Semaphore(2)  # mirrors your old parallelism: 2 
+
+async def run_scan_guarded(installation_id, project_id, mappings):
+    async with SCAN_SEMAPHORE:
+        await run_scan(installation_id, project_id, mappings)
+        
+@router.post("/execute")
+async def execute_scan(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    upstash_signature: str | None = Header(None, alias="Upstash-Signature")
+):
     """
-    Start a background code entity extraction scan.
-    Returns a job ID immediately — use SSE stream to monitor progress.
+    QStash webhook endpoint to execute a scan.
+    Verifies the request signature and executes the scan synchronously (but non-blocking to the loop).
+    Returns 200 OK only when done, allowing QStash to control concurrency.
     """
-    if not body.mappings:
-        raise HTTPException(status_code=400, detail="No repository mappings provided.")
+    body_bytes = await request.body()
 
-    # Create the job
-    job_id = create_scan_job()
+    # Verify signature if signature is present or if we are not in development env
+    if settings.env != "development" or upstash_signature:
+        if not upstash_signature:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing Upstash-Signature header"
+            )
+        try:
+            receiver.verify(
+                body=body_bytes.decode("utf-8"),
+                signature=upstash_signature,
+                url=settings.scan_execute_url,  # the exact public URL this endpoint is reachable at
+            )
+        except SignatureError as e:
+            print(f"[QStash] Signature verification failed: {e}")
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Upstash-Signature")
 
-    # Convert Pydantic models to dicts for the background task
-    mappings_data = [m.model_dump() for m in body.mappings]
 
-    # Launch the scan in the background
+    # Parse and validate request payload
+    try:
+        body_json = json.loads(body_bytes.decode('utf-8'))
+        payload = FirstScanRequest(**body_json)
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid payload: {e}"
+        )
+
+    if not payload.mappings:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No repository mappings provided."
+        )
+
+    mappings_data = [m.model_dump() for m in payload.mappings]
+
     background_tasks.add_task(
-        run_scan,
-        job_id=job_id,
-        installation_id=body.installationId,
-        project_id=body.projectId,
+        run_scan_guarded,
+        installation_id=payload.installationId,
+        project_id=payload.projectId,
         mappings=mappings_data,
     )
 
-    return {"jobId": job_id}
+    return {"message": "Scan accepted"}
 
+@router.post("/failure-callback")
+async def scan_failure_callback(request: Request):
+    body = await request.json()
 
-@router.get("/stream/{job_id}")
-async def scan_stream(job_id: str):
-    """
-    SSE endpoint — streams scan progress events to the frontend.
-    The client connects via EventSource and receives real-time updates
-    until the scan completes or errors.
-    """
-    if job_id not in scan_jobs:
-        raise HTTPException(status_code=404, detail="Scan job not found.")
+    source_body_b64 = body.get("sourceBody", "")
+    try:
+        decoded = base64.b64decode(source_body_b64).decode("utf-8") if source_body_b64 else "{}"
+        original = json.loads(decoded)
+    except Exception as e:
+        print(f"[QStash] Failed to decode/parse sourceBody: {e}")
+        original = {}
 
-    async def event_generator():
-        """Yields SSE events until the scan job completes or errors."""
-        last_status = None
-        last_progress = None
-
-        while True:
-            job = scan_jobs.get(job_id)
-            if not job:
-                # Job was cleaned up
-                yield f"data: {json.dumps({'status': 'error', 'error': 'Job not found'})}\n\n"
-                break
-
-            # Only send an event when something changes
-            if job["status"] != last_status or job["progress"] != last_progress:
-                last_status = job["status"]
-                last_progress = job["progress"]
-
-                event_data = {
-                    "status": job["status"],
-                    "progress": job["progress"],
-                }
-
-                # Include results or error in the final event
-                if job["status"] == "complete":
-                    event_data["results"] = job["results"]
-                    yield f"data: {json.dumps(event_data)}\n\n"
-                    break
-                elif job["status"] == "error":
-                    event_data["error"] = job["error"]
-                    yield f"data: {json.dumps(event_data)}\n\n"
-                    break
-
-                yield f"data: {json.dumps(event_data)}\n\n"
-
-            # Poll interval — check for updates every 500ms
-            await asyncio.sleep(0.5)
-
-        # Clean up the job after streaming is done
-        scan_jobs.pop(job_id, None)
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",  # Disable Nginx buffering if behind proxy
-        },
-    )
+    project_id = original.get("projectId")
+    if project_id:
+        await _update_scan_status(
+            get_db(), project_id, "error", 100, "error",
+            error="QStash delivery failed after retries."
+        )
+    return {"ok": True}

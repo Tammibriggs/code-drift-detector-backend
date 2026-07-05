@@ -4,6 +4,7 @@ Uses surrounding doc context to disambiguate candidates when multiple entities s
 Implements RecoDoc CodeEntity inheritance parameters restricting checks to class-based definitions.
 """
 
+from bson import dbref
 from typing import Dict
 import re
 from app.reconciliation.candidate_finder import Candidate
@@ -42,7 +43,7 @@ def filter_by_context(
     """
     probable_kind = ref.get("probableKind")
 
-    if len(candidates) <= 1 and not has_parent:
+    if len(candidates) <= 1 and not has_parent and not ref.get('context', {}).get('immediate'):
         return candidates, None
 
     if probable_kind not in ("accessor", "property", "callable", "unknown"):
@@ -63,6 +64,9 @@ def filter_by_context(
         glob_ids
     ]
 
+    # if ref.get('rawText').split("(")[0].strip() == 'values' and ref.get('lineStart') == 416:
+    #     print(ref)
+        
     count = 0
     # if count < 1 and ref.get('rawText').split("(")[0].strip() in 'compile' and ref.get('lineStart') == 689:
     #         print(ref)
@@ -112,7 +116,7 @@ def filter_by_context(
                             continue
                     context_entities.setdefault(cid, []).append(entity)
 
-        # if count < 1 and ref.get('rawText').split("(")[0].strip() == 'messages' and ref.get('lineStart') == 186:
+        # if count < 1 and ref.get('rawText').split("(")[0].strip() == 'values' and ref.get('lineStart') == 416:
         #     print(context_entities)
         #     count += 1
 
@@ -127,10 +131,10 @@ def filter_by_context(
                 associated_types = entity.get("associatedType")
                 if not target_package_length:
                     similar_entity_packages = [e.get('packageURI') for e in entities if e.get('name') == entity.get('name')]
-                # if ref.get('rawText').split("(")[0].strip() == 'messages' and ref.get('lineStart') == 186:
-                #         ctx_ref_name = doc_refs_by_id[cid].get('rawText').split("(")[0]
-                #         print(entity, similar_entity_packages, (cid, ctx_ref_name))
-                #         count += 1
+                # if ref.get('rawText').split("(")[0].strip() == 'compile' and ref.get('lineStart') == 713:
+                #     ctx_ref_name = doc_refs_by_id[cid].get('rawText').split("(")[0]
+                #     print(entity, similar_entity_packages, (cid, ctx_ref_name))
+                #     count += 1
                 for assoc_type in associated_types:
                     new_matched = [
                         c for c in candidates
@@ -138,7 +142,7 @@ def filter_by_context(
                         or (probable_kind == 'unknown' and ref.get('extractionSource') == 'inline_code' and c.entity_type == 'function') # [might overfit, prevent filtering out functions]
                     ]
 
-                    # if ref.get('rawText') == 'wrapToolCall' and ref.get('lineStart') == 70:
+                    # if ref.get('rawText') == 'tool_call_id' and ref.get('lineStart') == 11:
                     #     print(new_matched)
 
                     if target_package_length and matched:
@@ -156,16 +160,19 @@ def filter_by_context(
                         target_package_length = len(set(similar_entity_packages))
                         context_ref_packages_length = len(doc_refs_by_id.get(cid).get('packageURIs'))
                         if target_package_length < context_ref_packages_length and len(set(matched)) < target_package_length:
-                            # if ref.get('rawText').split("(")[0].strip() == 'toolCalls' and ref.get('lineStart') == 27 and ref.get('filePath') == '/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx':
+                            # if ref.get('rawText').split("(")[0].strip() == 'tool_call_id' and ref.get('lineStart') == 11:
                             #     print("new:", set(matched))
                             break
 
-                        # if ref.get('rawText').split("(")[0].strip() in ('checkpoint') and ref.get('lineStart') == 169:
+                        # if ref.get('rawText').split("(")[0].strip() in ('tool_call_id') and ref.get('lineStart') == 11:
                         #         ctx_ref_name = doc_refs_by_id[cid].get('rawText').split("(")[0]
                         #         # print(doc_refs_by_id[cid])
                         #         print("new:", entities, set(matched), similar_entity_packages, (cid, ctx_ref_name))
                         context_entity_package_match = [m for m in matched if entity.get('candidatePackages') and m.package_uri in entity.get('candidatePackages')] # [might overfit]
                         matched = context_entity_package_match if len(context_entity_package_match) else matched
+                        # if ref.get('rawText').split("(")[0].strip() in ('tool_call_id') and ref.get('lineStart') == 11:
+                        #         ctx_ref_name = doc_refs_by_id[cid].get('rawText').split("(")[0]
+                        #         print("new:", entities, set(matched), similar_entity_packages, (cid, ctx_ref_name))
                         return list(set(matched)),  "context_direct"
 
         # if ref.get('rawText').split("(")[0].strip() == 'toolCalls' and ref.get('lineStart') == 27 and ref.get('filePath') == '/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx':
@@ -228,3 +235,149 @@ def filter_by_context(
 
 
     return candidates, None
+
+
+def find_activating_context_ids(
+    candidates: list[Candidate],
+    ref: dict,
+    doc_refs_by_id: dict,
+    all_entities_map: dict,
+    cid_to_context_entities: dict | None = None,
+    class_to_descendants: dict | None = None,
+) -> dict[str, frozenset[str]]:
+    """
+    Identifies which context IDs from a ref's local and global context spheres
+    would activate the context filter (produce a match for at least one candidate).
+
+    Unlike filter_by_context, this function does NOT short-circuit on the first
+    match — it scans ALL local and global context IDs and returns a dict mapping
+    each activating CID to the frozenset of entity_ids that the context filter
+    matched for that CID (mirroring filter_by_context's matched list), via any
+    of the three stages:
+      1. Direct match  (candidate parent_name == entity's associatedType)
+      2. Ancestor match (candidate parent_name in entity's inheritanceChain)
+      3. Descendant match (candidate parent_name is a known subclass of associatedType)
+
+    Only local and global spheres are checked; immediate is intentionally excluded.
+    Used to pre-screen the LLM candidate pool for target parameter resolution.
+    Callers can use .keys() to get the set of activating CIDs, and compare the
+    frozenset values to detect when all contexts agree on the same candidates.
+    """
+    if not candidates:
+        return {}
+
+    probable_kind = ref.get("probableKind")
+    if probable_kind not in ("accessor", "property", "callable", "unknown"):
+        return {}
+
+    ctx = ref.get("context", {})
+    # Only local and global — immediate is excluded by design
+    all_cids = list(ctx.get("local") or []) + list(ctx.get("global") or [])
+
+    # Maps each activating CID -> frozenset of entity_ids matched by the context filter
+    activating: dict[str, frozenset[str]] = {}
+
+    for cid in all_cids:
+        if cid in activating:
+            continue  # Already confirmed — skip redundant work
+
+        # Resolve this context ID to its matching code entities
+        context_entities_for_cid: list = []
+        if cid_to_context_entities is not None:
+            context_entities_for_cid = cid_to_context_entities.get(cid, [])
+        else:
+            # Fallback O(N) scan when the pre-built index is unavailable
+            context_ref = doc_refs_by_id.get(cid)
+            if not context_ref:
+                continue
+            raw_text = context_ref.get("rawText", "")
+            name = raw_text.split("(")[0].strip()
+            if not name:
+                continue
+            ref_pkg_uris = context_ref.get("packageURIs") or []
+            for entity in all_entities_map.values():
+                if (
+                    entity.get("name") != name
+                    and name not in entity.get("aliases", [])
+                ):
+                    continue
+                if ref_pkg_uris:
+                    entity_package = entity.get("packageURI")
+                    re_exported_from = entity.get("reExportedFrom", [])
+                    primary_match = entity_package and any(entity_package in uri for uri in ref_pkg_uris)
+                    reexport_match = any(pkg and any(pkg in uri for uri in ref_pkg_uris) for pkg in re_exported_from)
+                    if not primary_match and not reexport_match:
+                        continue
+                context_entities_for_cid.append(entity)
+
+        if not context_entities_for_cid:
+            continue
+
+        # The candidates matched by the context filter for this CID (mirrors filter_by_context's
+        # matched list). Populated by whichever stage first produces a match.
+        cid_matched: list[Candidate] = []
+
+        # --- Stage 1: Direct match (candidate parent_name == entity's associatedType) ---
+        for entity in context_entities_for_cid:
+            associated_types = entity.get("associatedType") or []
+            for assoc_type in associated_types:
+                matched = [
+                    c for c in candidates
+                    if c.parent_name == assoc_type
+                    or (
+                        probable_kind == "unknown"
+                        and ref.get("extractionSource") == "inline_code"
+                        and c.entity_type == "function"
+                    )
+                ]
+                # Only count non-function matches as a true direct activation
+                if any(m.entity_type != "function" for m in matched):
+                    cid_matched = matched
+                    # if ref.get('rawText').split("(")[0].strip() == 'tasks' and ref.get('lineStart') == 462:
+                    #     print(doc_refs_by_id.get(cid).get('rawText'), matched)
+                    break
+            if cid_matched:
+                break
+
+        if cid_matched:
+            activating[cid] = frozenset(c.entity_id for c in cid_matched)
+            continue
+
+        # --- Stage 2: Ancestor match (candidate parent_name in inheritanceChain) ---
+        for entity in context_entities_for_cid:
+            for ancestor in entity.get("inheritanceChain", []):
+                matched = [c for c in candidates if c.parent_name == ancestor]
+                if matched:
+                    cid_matched = matched
+                    break
+            if cid_matched:
+                break
+
+        if cid_matched:
+            activating[cid] = frozenset(c.entity_id for c in cid_matched)
+            continue
+
+        # --- Stage 3: Descendant match (candidate parent_name is a subclass of associatedType) ---
+        for entity in context_entities_for_cid:
+            associated_types = entity.get("associatedType") or []
+            if not associated_types or not isinstance(associated_types, list):
+                continue
+            for assoc_type in associated_types:
+                if class_to_descendants is not None:
+                    descendants = class_to_descendants.get(assoc_type, [])
+                else:
+                    descendants = [
+                        e.get("name") for e in all_entities_map.values()
+                        if e.get("type") == "class" and assoc_type in e.get("inheritanceChain", [])
+                    ]
+                matched = [c for c in candidates if c.parent_name in descendants and c.parent_name]
+                if matched:
+                    cid_matched = matched
+                    break
+            if cid_matched:
+                break
+
+        if cid_matched:
+            activating[cid] = frozenset(c.entity_id for c in cid_matched)
+
+    return activating

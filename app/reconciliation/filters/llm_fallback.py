@@ -391,13 +391,26 @@ async def llm_resolve_parameter_parents_batch_async(
         valid_idx_str = ", ".join(str(idx) for idx in target_valid_indices[i]) or "(none — must use -1)"
         fn_name = t.get("functionName")
         fn_str = f", functionName: {fn_name}" if fn_name else ""
+
         lines = [
             f"  Slot: {slot_keys[i]}, Name: {t['rawText']}, Line: {t['lineStart']}, "
             f"typeAnnotation: {t.get('typeAnnotation') or 'None'}{fn_str}"
         ]
+
         usage = t.get("usageProperties") or []
         if usage:
             lines.append("       used as: ." + ", .".join(usage))
+
+        # Recap of just this slot's own allowed candidates, by name + chain,
+        # so the model doesn't have to scan the full pooled list to find them.
+        recap = []
+        for idx in target_valid_indices[i]:
+            c = candidates[idx]
+            chain = c.get("sourceChain")
+            label = c["rawText"] + (f" ({chain})" if chain else "")
+            recap.append(f"[{idx}] {label}")
+        lines.append("       candidates for this slot: " + ("; ".join(recap) if recap else "(none — must use -1)"))
+
         lines.append(f"       allowed indices: {valid_idx_str}")
         targets_formatted.append("\n".join(lines))
 
@@ -428,30 +441,34 @@ async def llm_resolve_parameter_parents_batch_async(
 
     # Cascade list of models to try in order of preference
     models_to_try = [
-        # 'gemini-2.5-flash',
-        # 'gemini-3.1-flash-lite',
-        # 'gemini-2.5-flash-lite',
-        'gemini-3.5-flash'
+        "gemini-2.5-flash",
+        # "gemini-2.5-flash-lite",
+        # "gemini-3.1-flash-lite",
+        # "gemini-3.5-flash",
     ]
 
     for model_name in models_to_try:
         try:
-            # Wrap the async call in a timeout
+            config_kwargs = {
+                "system_instruction": PARAMETER_RESOLVER_SYSTEM_PROMPT,
+                "temperature": 0.0,
+                "response_mime_type": "application/json",
+                "response_schema": response_schema,
+            }
+
+            # Only add thinking_config for Gemini 3 models
+            if model_name.startswith("gemini-3"):
+                config_kwargs["thinking_config"] = types.ThinkingConfig(
+                    thinking_level=types.ThinkingLevel.MEDIUM,
+                )
+
             response = await asyncio.wait_for(
                 client.aio.models.generate_content(
                     model=model_name,
                     contents=[user_prompt],
-                    config=types.GenerateContentConfig(
-                        system_instruction=PARAMETER_RESOLVER_SYSTEM_PROMPT,
-                        temperature=0.0,
-                        response_mime_type="application/json",
-                        response_schema=response_schema,
-                        # thinking_config=types.ThinkingConfig(
-                        #     thinking_level=types.ThinkingLevel.MEDIUM
-                        # )
-                    ),
+                    config=types.GenerateContentConfig(**config_kwargs),
                 ),
-                timeout=timeout_seconds
+                timeout=timeout_seconds,
             )
 
             text = response.text.strip() if response.text else "{}"

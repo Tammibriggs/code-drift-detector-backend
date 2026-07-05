@@ -40,6 +40,7 @@ STDLIB_NAMES: Dict[str, set] = {
         "setTimeout", "setInterval", "clearTimeout", "clearInterval",
         "fetch", "Request", "Response", "Headers", "URL", "URLSearchParams",
         "Buffer", "process", "require", "module", "exports",
+        "window", "localStorage", "sessionStorage",
         # TypeScript utility types
         "Partial", "Required", "Readonly", "Record", "Pick", "Omit",
         "Exclude", "Extract", "NonNullable", "ReturnType", "InstanceType",

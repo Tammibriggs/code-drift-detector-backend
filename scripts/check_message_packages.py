@@ -14,11 +14,7 @@ from app.doc_extraction.post_processing import resolve_cross_page_variables, res
 
 # Extensible list of target message types
 TARGET_MESSAGES = [
-    "ToolMessage",
-    "AIMessage",
-    "HumanMessage",
-    "SystemMessage",
-    "ToolCallWithResult"
+    "AIMessage"
 ]
 
 def scan_docs(docs_path: Path, target_names: List[str]):

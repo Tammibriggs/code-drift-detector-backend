@@ -401,24 +401,6 @@
             {
                 "name": "tool_calls",
                 "type": "property",
-                "filePath": "langgraphjs/libs/sdk/src/types.messages.ts",
-                "lineStart": 100,
-                "lineEnd": 100,
-                "signature": "tool_calls?: ToolCall[] | undefined",
-                "parentName": "AIMessage",
-                "isExported": true,
-                "isSupportingType": true,
-                "parameters": [],
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "ToolCall[] | undefined",
-                "language": "typescript",
-                "packageURI": "@langchain/langgraph-sdk",
-                "_id": "entity_17778"
-            },
-            {
-                "name": "tool_calls",
-                "type": "property",
                 "filePath": "langchain-py/libs/core/langchain_core/messages/ai.py",
                 "lineStart": 170,
                 "lineEnd": 170,
@@ -507,24 +489,6 @@
                 "language": "typescript",
                 "packageURI": "@langchain/core",
                 "_id": "entity_9646"
-            },
-            {
-                "name": "tool_call_id",
-                "type": "property",
-                "filePath": "langgraphjs/libs/sdk/src/types.messages.ts",
-                "lineStart": 108,
-                "lineEnd": 108,
-                "signature": "tool_call_id: string",
-                "parentName": "ToolMessage",
-                "isExported": true,
-                "isSupportingType": true,
-                "parameters": [],
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": null,
-                "language": "typescript",
-                "packageURI": "@langchain/langgraph-sdk",
-                "_id": "entity_17784"
             }
         ]
     },
@@ -681,24 +645,6 @@
                 "language": "typescript",
                 "packageURI": "@langchain/core",
                 "_id": "entity_9646"
-            },
-            {
-                "name": "tool_call_id",
-                "type": "property",
-                "filePath": "langgraphjs/libs/sdk/src/types.messages.ts",
-                "lineStart": 108,
-                "lineEnd": 108,
-                "signature": "tool_call_id: string",
-                "parentName": "ToolMessage",
-                "isExported": true,
-                "isSupportingType": true,
-                "parameters": [],
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": null,
-                "language": "typescript",
-                "packageURI": "@langchain/langgraph-sdk",
-                "_id": "entity_17784"
             }
         ]
     },
@@ -2440,6 +2386,52 @@
         ]
     },
     {
+        "_id": "5283e37413db4962a0380cb629bb1392",
+        "rawText": "content",
+        "extractionSource": "code_block",
+        "sectionHeading": "Converting messages",
+        "lineStart": 116,
+        "lineEnd": 116,
+        "probableKind": "property",
+        "parent": "msg",
+        "rootParentId": "41d6229046d04b11ac257e7015eb2a07",
+        "variableName": null,
+        "firstSegment": "msg",
+        "codeBlockLanguage": "typescript",
+        "packageURIs": [],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "tsx",
+            "expandable"
+        ],
+        "extractionIndex": 76,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/integrations/assistant-ui.mdx",
+        "pageLanguages": [
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "content",
+                "type": "accessor",
+                "filePath": "langchain-js/libs/langchain-core/src/messages/base.ts",
+                "lineStart": 243,
+                "lineEnd": 243,
+                "signature": "$InferMessageContent",
+                "parentName": "BaseMessage",
+                "isExported": true,
+                "isSupportingType": false,
+                "parameters": [],
+                "inheritanceChain": [],
+                "associatedType": "$InferMessageContent",
+                "aliases": [],
+                "language": "typescript",
+                "packageURI": "@langchain/core",
+                "_id": "entity_9728"
+            }
+        ]
+    },
+    {
         "rawText": "ToolMessage",
         "extractionSource": "code_block",
         "sectionHeading": "Converting messages",
@@ -2657,80 +2649,6 @@
                 "language": "typescript",
                 "packageURI": "@langchain/react",
                 "_id": "entity_8142"
-            }
-        ]
-    },
-    {
-        "_id": "4412bffd111c4057962be062c699b775",
-        "rawText": "useStream({     apiUrl: \"http://localhost:2024\",     assistantId: \"agent\",   })",
-        "extractionSource": "inline_code",
-        "sectionHeading": "Inject the system prompt via useStream",
-        "lineStart": 96,
-        "lineEnd": 96,
-        "probableKind": "callable",
-        "parent": null,
-        "variableName": null,
-        "firstSegment": "stream",
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/integrations/openui.mdx",
-        "resolutions": [
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-react/src/stream.tsx",
-                "lineStart": 222,
-                "lineEnd": 228,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/react",
-                "_id": "entity_8142"
-            },
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-vue/src/index.ts",
-                "lineStart": 469,
-                "lineEnd": 474,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/vue",
-                "_id": "entity_8105"
-            },
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-svelte/src/index.ts",
-                "lineStart": 183,
-                "lineEnd": 188,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/svelte",
-                "_id": "entity_9267"
-            },
-            {
-                "name": "injectStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-angular/src/index.ts",
-                "lineStart": 346,
-                "lineEnd": 362,
-                "signature": "injectStream(options?: any): any",
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/angular",
-                "_id": "entity_11442"
             }
         ]
     },
@@ -3495,23 +3413,6 @@
         "resolutions": []
     },
     {
-        "_id": "f59e955778854abea967c561290f222b",
-        "rawText": "useStream({     apiUrl: import.meta.env.VITE_LANGGRAPH_API_URL ?? \"/api/langgraph\",   ...",
-        "extractionSource": "inline_code",
-        "sectionHeading": "Best practices",
-        "lineStart": 505,
-        "lineEnd": 505,
-        "probableKind": "callable",
-        "parent": null,
-        "variableName": null,
-        "firstSegment": "stream",
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "isExtracted": false,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/integrations/openui.mdx",
-        "resolutions": []
-    },
-    {
         "_id": "cc29ff3bf87c4719a10d652c42c92701",
         "rawText": "messages",
         "extractionSource": "code_block",
@@ -3542,80 +3443,6 @@
         "parent": null,
         "variableName": null,
         "firstSegment": null,
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/integrations/overview.mdx",
-        "resolutions": [
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-react/src/stream.tsx",
-                "lineStart": 222,
-                "lineEnd": 228,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/react",
-                "_id": "entity_8142"
-            },
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-vue/src/index.ts",
-                "lineStart": 469,
-                "lineEnd": 474,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/vue",
-                "_id": "entity_8105"
-            },
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-svelte/src/index.ts",
-                "lineStart": 183,
-                "lineEnd": 188,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/svelte",
-                "_id": "entity_9267"
-            },
-            {
-                "name": "injectStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-angular/src/index.ts",
-                "lineStart": 346,
-                "lineEnd": 362,
-                "signature": "injectStream(options?: any): any",
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/angular",
-                "_id": "entity_11442"
-            }
-        ]
-    },
-    {
-        "_id": "6dea50794181403ea0ef9f4d3886e2ea",
-        "rawText": "useStream",
-        "extractionSource": "inline_code",
-        "sectionHeading": "Integrations",
-        "lineStart": 15,
-        "lineEnd": 15,
-        "probableKind": "callable",
-        "parent": null,
-        "variableName": null,
-        "firstSegment": "stream",
         "codeBlockLanguage": null,
         "packageURI": null,
         "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/integrations/overview.mdx",
@@ -3807,80 +3634,6 @@
         ]
     },
     {
-        "_id": "e06f5db4ea8143e288e6797c7876bb96",
-        "rawText": "useStream",
-        "extractionSource": "inline_code",
-        "sectionHeading": "Choosing a library",
-        "lineStart": 36,
-        "lineEnd": 36,
-        "probableKind": "callable",
-        "parent": null,
-        "variableName": null,
-        "firstSegment": "stream",
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/integrations/overview.mdx",
-        "resolutions": [
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-react/src/stream.tsx",
-                "lineStart": 222,
-                "lineEnd": 228,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/react",
-                "_id": "entity_8142"
-            },
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-vue/src/index.ts",
-                "lineStart": 469,
-                "lineEnd": 474,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/vue",
-                "_id": "entity_8105"
-            },
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-svelte/src/index.ts",
-                "lineStart": 183,
-                "lineEnd": 188,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/svelte",
-                "_id": "entity_9267"
-            },
-            {
-                "name": "injectStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-angular/src/index.ts",
-                "lineStart": 346,
-                "lineEnd": 362,
-                "signature": "injectStream(options?: any): any",
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/angular",
-                "_id": "entity_11442"
-            }
-        ]
-    },
-    {
         "_id": "ff3143b7a6084679bef88e3202f1a29c",
         "rawText": "messages",
         "extractionSource": "inline_code",
@@ -3930,80 +3683,6 @@
                 "language": "typescript",
                 "packageURI": "@langchain/langgraph-sdk",
                 "_id": "entity_18479"
-            }
-        ]
-    },
-    {
-        "_id": "f3c4be90273845b8a39a589a51806b82",
-        "rawText": "useStream",
-        "extractionSource": "inline_code",
-        "sectionHeading": "Choosing a library",
-        "lineStart": 36,
-        "lineEnd": 36,
-        "probableKind": "callable",
-        "parent": null,
-        "variableName": null,
-        "firstSegment": "stream",
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/integrations/overview.mdx",
-        "resolutions": [
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-react/src/stream.tsx",
-                "lineStart": 222,
-                "lineEnd": 228,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/react",
-                "_id": "entity_8142"
-            },
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-vue/src/index.ts",
-                "lineStart": 469,
-                "lineEnd": 474,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/vue",
-                "_id": "entity_8105"
-            },
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-svelte/src/index.ts",
-                "lineStart": 183,
-                "lineEnd": 188,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/svelte",
-                "_id": "entity_9267"
-            },
-            {
-                "name": "injectStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-angular/src/index.ts",
-                "lineStart": 346,
-                "lineEnd": 362,
-                "signature": "injectStream(options?: any): any",
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/angular",
-                "_id": "entity_11442"
             }
         ]
     },
@@ -4554,6 +4233,26 @@
         "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/generative-ui.mdx",
         "pageLanguages": [
             "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "args",
+                "type": "property",
+                "filePath": "langgraphjs/libs/sdk/src/types.messages.ts",
+                "lineStart": 35,
+                "lineEnd": 35,
+                "signature": "args: { [x: string]: any }",
+                "parentName": "DefaultToolCall",
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": [],
+                "language": "typescript",
+                "packageURI": "@langchain/langgraph-sdk",
+                "_id": "entity_19004"
+            }
         ]
     },
     {
@@ -4841,6 +4540,52 @@
         ]
     },
     {
+        "_id": "b2d64f9bb2ea48f880071581314f1771",
+        "rawText": "args",
+        "extractionSource": "code_block",
+        "sectionHeading": "Connect to the agent",
+        "lineStart": 172,
+        "lineEnd": 172,
+        "probableKind": "property",
+        "parent": "[0]",
+        "rootParentId": "86773784d99348188b43070d2604d3a7",
+        "variableName": null,
+        "firstSegment": "aiMessage",
+        "codeBlockLanguage": "typescript",
+        "packageURIs": [],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "vue",
+            "vue"
+        ],
+        "extractionIndex": 108,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/generative-ui.mdx",
+        "pageLanguages": [
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "args",
+                "type": "property",
+                "filePath": "langgraphjs/libs/sdk/src/types.messages.ts",
+                "lineStart": 35,
+                "lineEnd": 35,
+                "signature": "args: { [x: string]: any }",
+                "parentName": "DefaultToolCall",
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": [],
+                "language": "typescript",
+                "packageURI": "@langchain/langgraph-sdk",
+                "_id": "entity_19004"
+            }
+        ]
+    },
+    {
         "_id": "48af8d98b1a94191881b7aecca558fa6",
         "rawText": "useStream",
         "extractionSource": "code_block",
@@ -5122,6 +4867,54 @@
         "codeBlockTags": [
             "svelte",
             "svelte"
+        ]
+    },
+    {
+        "_id": "a8ce393fd8e84a7bb27d00aed189df4b",
+        "rawText": "args",
+        "extractionSource": "code_block",
+        "sectionHeading": "Connect to the agent",
+        "lineStart": 187,
+        "lineEnd": 187,
+        "probableKind": "property",
+        "parent": "tool_calls",
+        "rootParentId": "d6c65685361848d78808211c6f284d28",
+        "variableName": null,
+        "firstSegment": "aiMessage",
+        "codeBlockLanguage": "typescript",
+        "packageURIs": [],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "callbackParamScope": null,
+        "is_last": true,
+        "codeBlockTags": [
+            "svelte",
+            "svelte"
+        ],
+        "extractionIndex": 115,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/generative-ui.mdx",
+        "pageLanguages": [
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "args",
+                "type": "property",
+                "filePath": "langgraphjs/libs/sdk/src/types.messages.ts",
+                "lineStart": 35,
+                "lineEnd": 35,
+                "signature": "args: { [x: string]: any }",
+                "parentName": "DefaultToolCall",
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": [],
+                "language": "typescript",
+                "packageURI": "@langchain/langgraph-sdk",
+                "_id": "entity_19004"
+            }
         ]
     },
     {
@@ -5448,6 +5241,102 @@
         ]
     },
     {
+        "_id": "748c2c3bd3fd49429e18acdc445b37d7",
+        "rawText": "args",
+        "extractionSource": "code_block",
+        "sectionHeading": "Connect to the agent",
+        "lineStart": 208,
+        "lineEnd": 208,
+        "probableKind": "property",
+        "parent": "[0]",
+        "rootParentId": "b395c12ec8c545429b1acdeb9fb09c21",
+        "variableName": null,
+        "firstSegment": "ai",
+        "codeBlockLanguage": "typescript",
+        "packageURIs": [],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "ts",
+            "angular"
+        ],
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/generative-ui.mdx",
+        "pageLanguages": [
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "args",
+                "type": "property",
+                "filePath": "langgraphjs/libs/sdk/src/types.messages.ts",
+                "lineStart": 35,
+                "lineEnd": 35,
+                "signature": "args: { [x: string]: any }",
+                "parentName": "DefaultToolCall",
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": [],
+                "language": "typescript",
+                "packageURI": "@langchain/langgraph-sdk",
+                "_id": "entity_19004"
+            }
+        ]
+    },
+    {
+        "_id": "8282e6e8f4374582a315c943b36cf1cf",
+        "rawText": "isLoading",
+        "extractionSource": "code_block",
+        "sectionHeading": "Stream and render progressively",
+        "lineStart": 246,
+        "lineEnd": 246,
+        "probableKind": "property",
+        "parent": "useStream({     apiUrl: \"http://localhost:2024\",     assistantId: \"generative_ui\",   })",
+        "rootParentId": "b8cbd1b38ef4415b9d4481d65cc4d7dd",
+        "variableName": null,
+        "firstSegment": "stream",
+        "codeBlockLanguage": "typescript",
+        "packageURIs": [],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "tsx"
+        ],
+        "extractionIndex": 163,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/generative-ui.mdx",
+        "pageLanguages": [
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "isLoading",
+                "type": "property",
+                "filePath": "langgraphjs/libs/sdk/src/ui/stream/base.ts",
+                "lineStart": 72,
+                "lineEnd": 72,
+                "signature": "isLoading: boolean",
+                "parentName": "BaseStream",
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": [],
+                "language": "typescript",
+                "packageURI": "@langchain/langgraph-sdk",
+                "reExportedFrom": [
+                    "@langchain/angular",
+                    "@langchain/vue",
+                    "@langchain/react",
+                    "@langchain/svelte"
+                ],
+                "_id": "entity_19730"
+            }
+        ]
+    },
+    {
         "_id": "b2a621b9607d457592960cfb13581172",
         "rawText": "stop()",
         "extractionSource": "inline_code",
@@ -5650,65 +5539,7 @@
         "packageURI": null,
         "isDestructured": false,
         "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/join-rejoin.mdx",
-        "resolutions": [
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-react/src/stream.tsx",
-                "lineStart": 222,
-                "lineEnd": 228,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/react",
-                "_id": "entity_8142"
-            },
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-vue/src/index.ts",
-                "lineStart": 469,
-                "lineEnd": 474,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/vue",
-                "_id": "entity_8105"
-            },
-            {
-                "name": "useStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-svelte/src/index.ts",
-                "lineStart": 183,
-                "lineEnd": 188,
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/svelte",
-                "_id": "entity_9267"
-            },
-            {
-                "name": "injectStream",
-                "type": "function",
-                "filePath": "langgraphjs/libs/sdk-angular/src/index.ts",
-                "lineStart": 346,
-                "lineEnd": 362,
-                "signature": "injectStream(options?: any): any",
-                "parentName": null,
-                "inheritanceChain": [],
-                "aliases": [],
-                "associatedType": "any",
-                "language": "typescript",
-                "packageURI": "@langchain/angular",
-                "_id": "entity_11442"
-            }
-        ]
+        "resolutions": []
     },
     {
         "_id": "2aabc4ecad2b42f1a3d6d288a8e54cee",
@@ -9867,20 +9698,28 @@
     },
     {
         "_id": "4e114498d25845b59fd3d45a7c241aa5",
-        "rawText": "useStream",
+        "rawText": "useStream({     apiUrl: AGENT_URL,     assistantId: \"time_travel\",     fetchStateHisto...",
         "extractionSource": "code_block",
         "sectionHeading": "Setting up useStream",
         "lineStart": 166,
         "lineEnd": 166,
-        "probableKind": "accessor",
+        "probableKind": "callable",
         "parent": null,
         "rootParentId": null,
         "variableName": null,
         "firstSegment": "stream",
         "codeBlockLanguage": "typescript",
-        "packageURI": "@langchain/angular",
+        "packageURIs": [
+            "@langchain/angular"
+        ],
         "isDestructured": false,
+        "isVariableResolved": true,
+        "callbackParamScope": null,
+        "extractionIndex": 48,
         "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/time-travel.mdx",
+        "pageLanguages": [
+            "typescript"
+        ],
         "resolutions": [
             {
                 "name": "injectStream",
@@ -13136,63 +12975,6 @@
         ]
     },
     {
-        "_id": "59e45574a75e4f3096d8b1b22879d4e3",
-        "rawText": "pending",
-        "extractionSource": "inline_code",
-        "sectionHeading": "The ToolCallWithResult type",
-        "lineStart": 159,
-        "lineEnd": 159,
-        "probableKind": "unknown",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "isDestructured": false,
-        "remove": true,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx",
-        "resolutions": []
-    },
-    {
-        "_id": "fcc57ff27f1344989276152e93f13539",
-        "rawText": "completed",
-        "extractionSource": "inline_code",
-        "sectionHeading": "The ToolCallWithResult type",
-        "lineStart": 159,
-        "lineEnd": 159,
-        "probableKind": "unknown",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "isDestructured": false,
-        "remove": true,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx",
-        "resolutions": []
-    },
-    {
-        "_id": "fcc57ff27f1344989276152e93f13539",
-        "rawText": "error",
-        "extractionSource": "inline_code",
-        "sectionHeading": "The ToolCallWithResult type",
-        "lineStart": 159,
-        "lineEnd": 159,
-        "probableKind": "unknown",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "isDestructured": false,
-        "remove": true,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx",
-        "resolutions": []
-    },
-    {
         "_id": "6b52395eb2c44a7fbf30dc2f4c4f64d4",
         "rawText": "call",
         "extractionSource": "inline_code",
@@ -14937,7 +14719,26 @@
         "packageURI": null,
         "isDestructured": false,
         "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx",
-        "resolutions": []
+        "resolutions": [
+            {
+                "name": "args",
+                "type": "property",
+                "filePath": "langgraphjs/libs/sdk/src/types.messages.ts",
+                "lineStart": 35,
+                "lineEnd": 35,
+                "signature": "args: { [x: string]: any }",
+                "parentName": "DefaultToolCall",
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": null,
+                "language": "typescript",
+                "packageURI": "@langchain/langgraph-sdk",
+                "_id": "entity_17760"
+            }
+        ]
     },
     {
         "_id": "9e39e064f5a54e5ab15f9f4a4bd94104",
@@ -15294,63 +15095,6 @@
                 "_id": "entity_17761"
             }
         ]
-    },
-    {
-        "_id": "59e45574a75e4f3096d8b1b22879d4e3",
-        "rawText": "pending",
-        "extractionSource": "inline_code",
-        "sectionHeading": "Rendering tool calls inline with streaming text",
-        "lineStart": 320,
-        "lineEnd": 320,
-        "probableKind": "unknown",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "isDestructured": false,
-        "remove": true,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx",
-        "resolutions": []
-    },
-    {
-        "_id": "fcc57ff27f1344989276152e93f13539",
-        "rawText": "completed",
-        "extractionSource": "inline_code",
-        "sectionHeading": "Rendering tool calls inline with streaming text",
-        "lineStart": 321,
-        "lineEnd": 321,
-        "probableKind": "unknown",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "isDestructured": false,
-        "remove": true,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx",
-        "resolutions": []
-    },
-    {
-        "_id": "fcc57ff27f1344989276152e93f13539",
-        "rawText": "error",
-        "extractionSource": "inline_code",
-        "sectionHeading": "Rendering tool calls inline with streaming text",
-        "lineStart": 321,
-        "lineEnd": 321,
-        "probableKind": "unknown",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "isDestructured": false,
-        "remove": true,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx",
-        "resolutions": []
     },
     {
         "_id": "f1c69405fe0844e096b40bc27780bc96",
@@ -15726,63 +15470,6 @@
                 "_id": "entity_17759"
             }
         ]
-    },
-    {
-        "_id": "a13b7377adf94d3f83f737c8a8508542",
-        "rawText": "pending",
-        "extractionSource": "inline_code",
-        "sectionHeading": "Best practices",
-        "lineStart": 353,
-        "lineEnd": 353,
-        "probableKind": "unknown",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "isDestructured": false,
-        "remove": true,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx",
-        "resolutions": []
-    },
-    {
-        "_id": "1c4debce869646498a1131d86fd8207d",
-        "rawText": "completed",
-        "extractionSource": "inline_code",
-        "sectionHeading": "Best practices",
-        "lineStart": 353,
-        "lineEnd": 353,
-        "probableKind": "unknown",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "isDestructured": false,
-        "remove": true,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx",
-        "resolutions": []
-    },
-    {
-        "_id": "1c4debce869646498a1131d86fd8207d31",
-        "rawText": "error",
-        "extractionSource": "inline_code",
-        "sectionHeading": "Best practices",
-        "lineStart": 353,
-        "lineEnd": 353,
-        "probableKind": "unknown",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": null,
-        "packageURI": null,
-        "isDestructured": false,
-        "remove": true,
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx",
-        "resolutions": []
     },
     {
         "_id": "064e64da7e0d44b380e728ceaa225fad",
@@ -16720,6 +16407,151 @@
         ]
     },
     {
+        "_id": "b62b6bbf0b204f16853a74123af3f0a1",
+        "rawText": "after_model",
+        "extractionSource": "code_block",
+        "sectionHeading": "Node-style hooks",
+        "lineStart": 96,
+        "lineEnd": 96,
+        "probableKind": "callable",
+        "parent": null,
+        "rootParentId": null,
+        "variableName": null,
+        "firstSegment": null,
+        "codeBlockLanguage": "python",
+        "packageURIs": [
+            "langchain.agents.middleware"
+        ],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "python"
+        ],
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
+        "pageLanguages": [
+            "python",
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "after_model",
+                "type": "function",
+                "filePath": "langchain-py/libs/langchain_v1/langchain/agents/middleware/types.py",
+                "lineStart": 1099,
+                "lineEnd": 1235,
+                "signature": "after_model( func: _CallableWithStateAndRuntime[StateT, ContextT] | None = None, *, state_schema: type[StateT] | None = None, tools: list[BaseTool] | None = None, can_jump_to: list[JumpTo] | None = None, name: str | None = None, ) -> ( Callable[[_CallableWithStateAndRuntime[StateT, ContextT]], AgentMiddleware[StateT, ContextT]] | AgentMiddleware[StateT, ContextT] )",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": false,
+                "isOverloaded": true,
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": "(\n    Callable[[_CallableWithStateAndRuntime[StateT, ContextT]], AgentMiddleware[StateT, ContextT]]\n    | AgentMiddleware[StateT, ContextT]\n)",
+                "language": "python",
+                "packageURI": "langchain",
+                "_id": "entity_126"
+            }
+        ]
+    },
+    {
+        "_id": "23f7d7b8abff45e28955928699546258",
+        "rawText": "AgentState",
+        "extractionSource": "code_block",
+        "sectionHeading": "Node-style hooks",
+        "lineStart": 97,
+        "lineEnd": 97,
+        "probableKind": "type_like",
+        "parent": null,
+        "rootParentId": null,
+        "variableName": null,
+        "firstSegment": null,
+        "codeBlockLanguage": "python",
+        "packageURIs": [
+            "langchain.agents.middleware"
+        ],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "python"
+        ],
+        "extractionIndex": 26,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
+        "pageLanguages": [
+            "python",
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "AgentState",
+                "type": "type",
+                "filePath": "langchain-py/libs/langchain_v1/langchain/agents/middleware/types.py",
+                "lineStart": 350,
+                "lineEnd": 355,
+                "signature": "AgentState",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [
+                    "TypedDict"
+                ],
+                "aliases": [],
+                "associatedType": "AgentState",
+                "language": "python",
+                "packageURI": "langchain",
+                "_id": "entity_104"
+            }
+        ]
+    },
+    {
+        "_id": "db958bbafb14484292785bbb1037e8b7",
+        "rawText": "Runtime",
+        "extractionSource": "code_block",
+        "sectionHeading": "Node-style hooks",
+        "lineStart": 97,
+        "lineEnd": 97,
+        "probableKind": "type_like",
+        "parent": null,
+        "rootParentId": null,
+        "variableName": null,
+        "firstSegment": null,
+        "codeBlockLanguage": "python",
+        "packageURIs": [
+            "langgraph.runtime"
+        ],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "python"
+        ],
+        "extractionIndex": 27,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
+        "pageLanguages": [
+            "python",
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "Runtime",
+                "type": "type",
+                "filePath": "langgraph-py/libs/langgraph/langgraph/runtime.py",
+                "lineStart": 90,
+                "lineEnd": 218,
+                "signature": "Runtime",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": "Runtime",
+                "language": "python",
+                "packageURI": "langgraph",
+                "_id": "entity_4836"
+            }
+        ]
+    },
+    {
         "_id": "a673621f14de404798870312e12d56a4",
         "rawText": "messages",
         "extractionSource": "code_block",
@@ -16981,6 +16813,54 @@
                 "language": "python",
                 "packageURI": "langgraph",
                 "_id": "entity_4836"
+            }
+        ]
+    },
+    {
+        "_id": "2ce21cb056234488943667989ed858f5",
+        "rawText": "AgentMiddleware",
+        "extractionSource": "code_block",
+        "sectionHeading": "Node-style hooks",
+        "lineStart": 112,
+        "lineEnd": 112,
+        "probableKind": "type_like",
+        "parent": null,
+        "rootParentId": null,
+        "variableName": null,
+        "firstSegment": null,
+        "codeBlockLanguage": "python",
+        "packageURIs": [
+            "langchain.agents.middleware"
+        ],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "python"
+        ],
+        "extractionIndex": 37,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
+        "pageLanguages": [
+            "typescript",
+            "python"
+        ],
+        "resolutions": [
+            {
+                "name": "AgentMiddleware",
+                "type": "class",
+                "filePath": "langchain-py/libs/langchain_v1/langchain/agents/middleware/types.py",
+                "lineStart": 380,
+                "lineEnd": 798,
+                "signature": "AgentMiddleware",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": false,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": "AgentMiddleware",
+                "language": "python",
+                "packageURI": "langchain",
+                "_id": "entity_108"
             }
         ]
     },
@@ -18278,6 +18158,54 @@
         ]
     },
     {
+        "_id": "800f860ab47d4d62b2bcb7d24d747e0b",
+        "rawText": "AgentMiddleware",
+        "extractionSource": "code_block",
+        "sectionHeading": "Wrap-style hooks",
+        "lineStart": 219,
+        "lineEnd": 219,
+        "probableKind": "type_like",
+        "parent": null,
+        "rootParentId": null,
+        "variableName": null,
+        "firstSegment": null,
+        "codeBlockLanguage": "python",
+        "packageURIs": [
+            "langchain.agents.middleware"
+        ],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "python"
+        ],
+        "extractionIndex": 93,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
+        "pageLanguages": [
+            "python",
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "AgentMiddleware",
+                "type": "class",
+                "filePath": "langchain-py/libs/langchain_v1/langchain/agents/middleware/types.py",
+                "lineStart": 380,
+                "lineEnd": 798,
+                "signature": "AgentMiddleware",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": false,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": "AgentMiddleware",
+                "language": "python",
+                "packageURI": "langchain",
+                "_id": "entity_108"
+            }
+        ]
+    },
+    {
         "_id": "86e6428f22de40718b0f93bde0d4f445",
         "rawText": "ModelRequest",
         "extractionSource": "code_block",
@@ -18881,6 +18809,45 @@
                 "language": "python",
                 "packageURI": "langchain",
                 "_id": "entity_98"
+            }
+        ]
+    },
+    {
+        "_id": "00b8bb395689490ebc31a0137d4f89aa",
+        "rawText": "Command",
+        "extractionSource": "inline_code",
+        "sectionHeading": "State updates",
+        "lineStart": 276,
+        "lineEnd": 276,
+        "probableKind": "type_like",
+        "parent": null,
+        "rootParentId": null,
+        "variableName": null,
+        "firstSegment": null,
+        "codeBlockLanguage": null,
+        "packageURI": null,
+        "isDestructured": false,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
+        "resolutions": [
+            {
+                "name": "Command",
+                "type": "type",
+                "filePath": "langgraph-py/libs/langgraph/langgraph/types.py",
+                "lineStart": 653,
+                "lineEnd": 702,
+                "signature": "Command",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [
+                    "ToolOutputMixin"
+                ],
+                "aliases": [],
+                "associatedType": "Command",
+                "language": "python",
+                "packageURI": "langgraph",
+                "_id": "entity_4964"
             }
         ]
     },
@@ -20665,6 +20632,41 @@
         "sectionHeading": "Composition with multiple middleware",
         "lineStart": 408,
         "lineEnd": 408,
+        "probableKind": "type_like",
+        "parent": null,
+        "rootParentId": null,
+        "variableName": null,
+        "firstSegment": null,
+        "codeBlockLanguage": null,
+        "packageURI": null,
+        "isDestructured": false,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
+        "resolutions": [
+            {
+                "name": "AIMessage",
+                "type": "class",
+                "filePath": "langchain-js/libs/langchain-core/src/messages/ai.ts",
+                "lineStart": 33,
+                "lineEnd": 229,
+                "parentName": null,
+                "inheritanceChain": [
+                    "BaseMessage",
+                    "AIMessageFields"
+                ],
+                "aliases": [],
+                "language": "typescript",
+                "packageURI": "@langchain/core",
+                "_id": "entity_4310"
+            }
+        ]
+    },
+    {
+        "_id": "f07483d287184a34942a5e51d398dd0f",
+        "rawText": "AIMessage",
+        "extractionSource": "inline_code",
+        "sectionHeading": "Composition with multiple middleware",
+        "lineStart": 410,
+        "lineEnd": 410,
         "probableKind": "type_like",
         "parent": null,
         "rootParentId": null,
@@ -25183,50 +25185,6 @@
         ]
     },
     {
-        "_id": "b928900160484ca599f596c1b1f88157",
-        "rawText": "before_model",
-        "extractionSource": "code_block",
-        "sectionHeading": "Custom state schema",
-        "lineStart": 764,
-        "lineEnd": 764,
-        "probableKind": "callable",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": "python",
-        "remove": true,
-        "packageURI": "langchain.agents.middleware",
-        "isDestructured": false,
-        "codeBlockTags": [
-            "python"
-        ],
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
-        "resolutions": []
-    },
-    {
-        "_id": "09701e5652204ad09bd4b55794553f55",
-        "rawText": "after_model",
-        "extractionSource": "code_block",
-        "sectionHeading": "Custom state schema",
-        "lineStart": 770,
-        "lineEnd": 770,
-        "probableKind": "callable",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": "python",
-        "remove": true,
-        "packageURI": "langchain.agents.middleware",
-        "isDestructured": false,
-        "codeBlockTags": [
-            "python"
-        ],
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
-        "resolutions": []
-    },
-    {
         "_id": "9918d00c507545f0a824daa1525ecb28",
         "rawText": "create_agent(     model=\"gpt-4.1\",     middleware=[CallCounterMiddleware()],     tools=[], )",
         "extractionSource": "code_block",
@@ -25623,6 +25581,52 @@
                 "language": "typescript",
                 "packageURI": "langchain",
                 "_id": "entity_5964"
+            }
+        ]
+    },
+    {
+        "_id": "254b6d83caba4731ada97613d1499864",
+        "rawText": "invoke({   messages: [new HumanMessage(\"Hello\")],   modelCallCount: 0,   userId: \"u...",
+        "extractionSource": "code_block",
+        "sectionHeading": "Invoke with custom state",
+        "lineStart": 829,
+        "lineEnd": 829,
+        "probableKind": "callable",
+        "parent": "createAgent({   model: \"gpt-4.1\",   tools: [...],   middleware: [callCounterMiddleware], })",
+        "rootParentId": "944c451c7d3d437abf06f5325c3087d9",
+        "variableName": "result",
+        "firstSegment": "agent",
+        "codeBlockLanguage": "typescript",
+        "packageURIs": [],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "typescript"
+        ],
+        "extractionIndex": 393,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
+        "pageLanguages": [
+            "python",
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "invoke",
+                "type": "method",
+                "filePath": "langchain-js/libs/langchain/src/agents/ReactAgent.ts",
+                "lineStart": 1191,
+                "lineEnd": 1218,
+                "signature": "invoke( state: InvokeStateParameter<Types>, config?: InvokeConfiguration< InferContextInput< Types[\"Context\"] extends AnyAnnotationRoot | InteropZodObject ? Types[\"Context\"] : AnyAnnotationRoot > & InferMiddlewareContextInputs<Types[\"Middleware\"]> > )",
+                "parentName": "ReactAgent",
+                "isExported": true,
+                "isSupportingType": false,
+                "isOverloaded": false,
+                "inheritanceChain": [],
+                "associatedType": null,
+                "aliases": [],
+                "language": "typescript",
+                "packageURI": "langchain",
+                "_id": "entity_5876"
             }
         ]
     },
@@ -27993,26 +27997,102 @@
         ]
     },
     {
-        "_id": "0b80f682f3914dca9319cd039a587f31",
-        "rawText": "after_model",
+        "_id": "4d3ec9728f234922bce1b2430d68dee1",
+        "rawText": "AgentState",
         "extractionSource": "code_block",
         "sectionHeading": "Agent jumps",
         "lineStart": 1050,
         "lineEnd": 1050,
-        "probableKind": "callable",
+        "probableKind": "type_like",
         "parent": null,
         "rootParentId": null,
         "variableName": null,
         "firstSegment": null,
         "codeBlockLanguage": "python",
-        "remove": true,
-        "packageURI": "langchain.agents.middleware",
+        "packageURIs": [
+            "langchain.agents.middleware"
+        ],
         "isDestructured": false,
+        "isVariableResolved": false,
         "codeBlockTags": [
             "python"
         ],
+        "extractionIndex": 517,
         "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
-        "resolutions": []
+        "pageLanguages": [
+            "python",
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "AgentState",
+                "type": "type",
+                "filePath": "langchain-py/libs/langchain_v1/langchain/agents/middleware/types.py",
+                "lineStart": 350,
+                "lineEnd": 355,
+                "signature": "AgentState",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [
+                    "TypedDict"
+                ],
+                "aliases": [],
+                "associatedType": "AgentState",
+                "language": "python",
+                "packageURI": "langchain",
+                "_id": "entity_104"
+            }
+        ]
+    },
+    {
+        "_id": "d3596a00041245e3a4084ca082df3f63",
+        "rawText": "Runtime",
+        "extractionSource": "code_block",
+        "sectionHeading": "Agent jumps",
+        "lineStart": 1050,
+        "lineEnd": 1050,
+        "probableKind": "type_like",
+        "parent": null,
+        "rootParentId": null,
+        "variableName": null,
+        "firstSegment": null,
+        "codeBlockLanguage": "python",
+        "packageURIs": [
+            "langgraph.runtime"
+        ],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "python"
+        ],
+        "extractionIndex": 518,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
+        "pageLanguages": [
+            "python",
+            "typescript"
+        ],
+        "resolutions": [
+            {
+                "name": "Runtime",
+                "type": "type",
+                "filePath": "langgraph-py/libs/langgraph/langgraph/runtime.py",
+                "lineStart": 90,
+                "lineEnd": 218,
+                "signature": "Runtime",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": "Runtime",
+                "language": "python",
+                "packageURI": "langgraph",
+                "_id": "entity_4836"
+            }
+        ]
     },
     {
         "_id": "5b93cb3289d643dcb05f03b55f8450f2",
@@ -31134,28 +31214,6 @@
         ]
     },
     {
-        "_id": "6352f7b7e53b4a3aa1ffc821efe753ac",
-        "rawText": "wrap_model_call",
-        "extractionSource": "code_block",
-        "sectionHeading": "Prompt caching (Anthropic)",
-        "lineStart": 1347,
-        "lineEnd": 1347,
-        "probableKind": "unknown",
-        "parent": null,
-        "rootParentId": null,
-        "variableName": null,
-        "firstSegment": null,
-        "codeBlockLanguage": "python",
-        "remove": true,
-        "packageURI": "langchain.agents.middleware",
-        "isDestructured": false,
-        "codeBlockTags": [
-            "python"
-        ],
-        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/middleware/custom.mdx",
-        "resolutions": []
-    },
-    {
         "_id": "39867b3bd0fc41f7919c0824d1221e6e",
         "rawText": "ModelRequest",
         "extractionSource": "code_block",
@@ -33882,7 +33940,7 @@
     },
     {
         "_id": "1978feaa56f74ab4a647ca588b3cc55b",
-        "rawText": "new StateGraph(State)",
+        "rawText": "StateGraph",
         "extractionSource": "code_block",
         "sectionHeading": "Build a simple workflow",
         "lineStart": 99,
@@ -36470,7 +36528,7 @@
     },
     {
         "_id": "e79d7fe3a95b44aeb3f38e13abe55539",
-        "rawText": "new StateGraph(State)",
+        "rawText": "StateGraph",
         "extractionSource": "code_block",
         "sectionHeading": "WNBA knowledge base with rosters, game results, and player stats",
         "lineStart": 310,
@@ -41894,7 +41952,25 @@
             "typescript"
         ],
         "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/multi-agent/handoffs-customer-support.mdx",
-        "resolutions": []
+        "resolutions": [
+            {
+                "name": "tool",
+                "type": "function",
+                "filePath": "langchain-js/libs/langchain/src/tools/headless.ts",
+                "lineStart": 211,
+                "lineEnd": 222,
+                "signature": "tool( funcOrFields: unknown, fields?: unknown )",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": false,
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": null,
+                "language": "typescript",
+                "packageURI": "langchain",
+                "_id": "entity_8749"
+            }
+        ]
     },
     {
         "_id": "e0d77091fcb5492f975a7cae8fb5a7cf",
@@ -41957,7 +42033,25 @@
             "typescript"
         ],
         "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/multi-agent/handoffs-customer-support.mdx",
-        "resolutions": []
+        "resolutions": [
+            {
+                "name": "tool",
+                "type": "function",
+                "filePath": "langchain-js/libs/langchain/src/tools/headless.ts",
+                "lineStart": 211,
+                "lineEnd": 222,
+                "signature": "tool( funcOrFields: unknown, fields?: unknown )",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": false,
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": null,
+                "language": "typescript",
+                "packageURI": "langchain",
+                "_id": "entity_8749"
+            }
+        ]
     },
     {
         "_id": "601fa81a0cf34c7e8bbfa59cc1bb9c1a",
@@ -42734,6 +42828,56 @@
                 "language": "python",
                 "packageURI": "langchain",
                 "_id": "entity_3"
+            }
+        ]
+    },
+    {
+        "_id": "5297dbcd13234c7fb0332e00700a022a",
+        "rawText": "AgentState",
+        "extractionSource": "code_block",
+        "sectionHeading": "Complete example",
+        "lineStart": 1045,
+        "lineEnd": 1045,
+        "probableKind": "type_like",
+        "parent": null,
+        "rootParentId": null,
+        "variableName": null,
+        "firstSegment": null,
+        "codeBlockLanguage": "python",
+        "packageURIs": [
+            "langchain.agents"
+        ],
+        "isDestructured": false,
+        "isVariableResolved": false,
+        "codeBlockTags": [
+            "python"
+        ],
+        "extractionIndex": 336,
+        "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/multi-agent/handoffs-customer-support.mdx",
+        "pageLanguages": [
+            "typescript",
+            "python"
+        ],
+        "resolutions": [
+            {
+                "name": "AgentState",
+                "type": "type",
+                "filePath": "langchain-py/libs/langchain_v1/langchain/agents/middleware/types.py",
+                "lineStart": 350,
+                "lineEnd": 355,
+                "signature": "AgentState",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": true,
+                "parameters": [],
+                "inheritanceChain": [
+                    "TypedDict"
+                ],
+                "aliases": [],
+                "associatedType": "AgentState",
+                "language": "python",
+                "packageURI": "langchain",
+                "_id": "entity_104"
             }
         ]
     },
@@ -45047,7 +45191,25 @@
             "typescript"
         ],
         "filePath": "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/multi-agent/handoffs-customer-support.mdx",
-        "resolutions": []
+        "resolutions": [
+            {
+                "name": "tool",
+                "type": "function",
+                "filePath": "langchain-js/libs/langchain/src/tools/headless.ts",
+                "lineStart": 211,
+                "lineEnd": 222,
+                "signature": "tool( funcOrFields: unknown, fields?: unknown )",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": false,
+                "inheritanceChain": [],
+                "aliases": [],
+                "associatedType": null,
+                "language": "typescript",
+                "packageURI": "langchain",
+                "_id": "entity_8749"
+            }
+        ]
     },
     {
         "_id": "e31115bd442c4244b30348f48d2e387b",
@@ -47305,6 +47467,26 @@
                 "language": "python",
                 "packageURI": "langgraph",
                 "_id": "entity_4962"
+            },
+            {
+                "name": "Send",
+                "type": "class",
+                "filePath": "langgraphjs/libs/langgraph-core/src/constants.ts",
+                "lineStart": 181,
+                "lineEnd": 199,
+                "signature": "Send",
+                "parentName": null,
+                "isExported": true,
+                "isSupportingType": false,
+                "parameters": [],
+                "inheritanceChain": [
+                    "SendInterface"
+                ],
+                "aliases": [],
+                "associatedType": "Send",
+                "language": "typescript",
+                "packageURI": "@langchain/langgraph",
+                "_id": "entity_17596"
             }
         ]
     },
@@ -49206,7 +49388,7 @@
     },
     {
         "_id": "5e0be9c80e6843c18f5d0e97b422af1f",
-        "rawText": "new StateGraph(RouterState)",
+        "rawText": "StateGraph",
         "extractionSource": "code_block",
         "sectionHeading": "5. Compile the workflow",
         "lineStart": 689,

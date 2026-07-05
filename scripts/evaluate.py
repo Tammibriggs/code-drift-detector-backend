@@ -208,6 +208,13 @@ def evaluate(
                     f"  [Line {res_line}] ✓ Match: '{doc_ref.get('rawText')}' "
                     f"correctly linked to {gt_names}"
                 )
+            elif not resolutions:
+                # System produced no link at all for this ref — pure miss, not a wrong assertion.
+                fn += 1
+                evaluation_details[res_file_path].append(
+                    f"  [Line {res_line}] ✗ Missed (no resolution produced): "
+                    f"'{doc_ref.get('rawText')}' expected [{gt_names}]"
+                )
             else:
                 # FIX #2: A mislink is both a FP (wrong link produced) AND a FN
                 # (correct link not produced).  Previously only FP was counted,

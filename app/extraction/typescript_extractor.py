@@ -9,6 +9,9 @@ defined locally in the same file but not exported are also extracted
 return/param types of exported functions are still captured in the index.
 """
 
+from app.scanner import package_resolver
+from enum import member
+import re
 from typing import Iterator
 from tree_sitter_languages import get_parser, get_language
 from app.extraction.base_extractor import BaseExtractor, CodeEntityDict, extract_associated_types
@@ -97,6 +100,17 @@ class TypeScriptExtractor(BaseExtractor):
                 type_text = self._get_node_text(child, source_bytes)
                 return type_text.lstrip(": ").strip()
         return None
+    
+    def _resolve_this_return_type(self, type_text: str | None, class_name: str) -> str | None:
+        """
+        Replace bare 'this' references in a return type annotation with the
+        enclosing class name, so `: this` resolves to the actual class instead
+        of being silently dropped (lowercase 'this' doesn't match the
+        capitalized-token regex in extract_associated_types).
+        """
+        if not type_text:
+            return type_text
+        return re.sub(r'\bthis\b', class_name, type_text)
 
     def _extract_signature(self, node, source_bytes: bytes, name_override: str = None) -> str:
         """
@@ -120,6 +134,123 @@ class TypeScriptExtractor(BaseExtractor):
             sig += f"{return_type}"
         return self._clean_signature(sig)
 
+    def _collect_type_param_names(self, *nodes, source_bytes: bytes) -> set[str]:
+        """Generic param names declared on a class/method — never real associated types."""
+        names: set[str] = set()
+        for node in nodes:
+            if node is None:
+                continue
+            for child in node.children:
+                if child.type != "type_parameters":
+                    continue
+                for param in child.children:
+                    if param.type != "type_parameter":
+                        continue
+                    name_node = param.child_by_field_name("name")
+                    if not name_node:
+                        for c in param.children:
+                            if c.type == "type_identifier":
+                                name_node = c
+                                break
+                    if name_node:
+                        names.add(self._get_node_text(name_node, source_bytes))
+        return names
+
+
+    def _infer_return_type_from_body(
+        self, fn_node, source_bytes: bytes, max_depth: int = 3
+    ) -> list[str]:
+        """
+        Fallback when a function/method has no explicit return-type annotation.
+        Looks for `return <expr> as <Type>` (recursing through if/try/switch but
+        not into nested functions), plus arrow-fn expression bodies, resolving
+        any asserted name that's actually a block-local `type X = ...` alias.
+        """
+        body = next((c for c in fn_node.children if c.type == "statement_block"), None)
+
+        local_aliases: dict[str, object] = {}
+        if body is not None:
+            for stmt in body.children:
+                if stmt.type == "type_alias_declaration":
+                    name_node = stmt.child_by_field_name("name")
+                    if name_node:
+                        local_aliases[self._get_node_text(name_node, source_bytes)] = stmt
+
+        def _unwrap(expr):
+            while expr and expr.type in ("parenthesized_expression", "await_expression"):
+                nxt = next((c for c in expr.children if c.type not in ("(", ")", "await")), None)
+                if nxt is None:
+                    break
+                expr = nxt
+            return expr
+
+        def _collect_returns(node, acc):
+            for child in node.children:
+                if child.type in ("function", "arrow_function", "function_expression",
+                                "method_definition", "function_declaration"):
+                    continue  # don't descend into nested functions
+                if child.type == "return_statement":
+                    expr = next((c for c in child.children if c.type not in ("return", ";")), None)
+                    if expr is not None:
+                        acc.append(expr)
+                else:
+                    _collect_returns(child, acc)
+
+        return_exprs: list = []
+        if body is not None:
+            _collect_returns(body, return_exprs)
+        else:
+            # arrow fn with implicit expression body: (x) => expr as Type
+            body_field = fn_node.child_by_field_name("body")
+            if body_field is not None and body_field.type != "statement_block":
+                return_exprs.append(body_field)
+
+        def _resolve(token: str, depth: int) -> list[str]:
+            if depth > max_depth or token not in local_aliases:
+                return [token]
+            value_node = local_aliases[token].child_by_field_name("value")
+            if not value_node:
+                return [token]
+            raw = self._get_node_text(value_node, source_bytes)
+            out: list[str] = []
+            for t in extract_associated_types(raw, LANGUAGE):
+                out.extend(_resolve(t, depth + 1))
+            return out or [token]
+
+        candidates, seen = [], set()
+        for expr in return_exprs:
+            expr = _unwrap(expr)
+            if expr is None or expr.type != "as_expression":
+                continue
+            type_node = self._get_as_expression_type_node(expr)
+            if not type_node:
+                continue
+            for token in extract_associated_types(self._get_node_text(type_node, source_bytes), LANGUAGE):
+                for resolved in _resolve(token, 0):
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        candidates.append(resolved)
+        return candidates
+    
+    def _get_as_expression_type_node(self, as_expr_node):
+        """
+        Return the asserted-type node of an `as_expression`
+        (the `Promise<FullState>` in `x as Promise<FullState>`).
+
+        tree-sitter-typescript does not reliably expose a `type` field on
+        as_expression — child_by_field_name("type") can silently return None
+        even on a well-formed cast. Fall back to position: the casted
+        expression is always the first child, the literal `as` keyword (if
+        present as its own child) is dropped, and whatever's left is the type.
+        """
+        type_node = as_expr_node.child_by_field_name("type")
+        if type_node is not None:
+            return type_node
+        remaining = [c for c in as_expr_node.children if c.type not in ("as", "comment")]
+        if len(remaining) >= 2:
+            return remaining[-1]
+        return None
+        
     def _extract_parameters(self, node, source_bytes: bytes) -> list[dict]:
         """
         Extract ordered parameter list from a function/method/arrow-function node.
@@ -259,24 +390,39 @@ class TypeScriptExtractor(BaseExtractor):
         heritage: list[str] = []
         seen: set[str] = set()
 
+        # The alias's own generic parameters (e.g. `Types` in
+        # `type MergedAgentState<Types extends AgentTypeConfig> = ...`) are not
+        # meaningful "parent types" — skip them when they show up as bare type
+        # arguments so recursing into generics doesn't reintroduce that noise.
+        own_type_params = self._collect_type_param_names(decl, source_bytes=source_bytes)
+
         def _collect(node) -> None:
             """Recursively walk a type node and append named types to heritage."""
             if node.type in ("type_identifier", "identifier"):
-                # Bare named type (e.g. HumanMessage, BaseStream)
                 name = self._get_node_text(node, source_bytes)
+                if name in own_type_params:
+                    return
                 if name not in seen:
                     seen.add(name)
                     heritage.append(name)
 
             elif node.type == "generic_type":
-                # Generic type like Array<T> or BaseStream<State, ToolCall, Bag>
-                # Capture only the base name, not the type arguments.
                 name_node = node.child_by_field_name("name")
                 if name_node:
                     name = self._get_node_text(name_node, source_bytes)
-                    if name not in seen:
+                    if name not in own_type_params and name not in seen:
                         seen.add(name)
                         heritage.append(name)
+                # NEW: recurse into the type arguments — a named type used as a
+                # generic parameter (e.g. BuiltInState in Omit<BuiltInState<...>, "jumpTo">)
+                # is a real associated type, not something to discard.
+                for child in node.children:
+                    if child.type != "type_arguments":
+                        continue
+                    for arg in child.children:
+                        if arg.type in ("<", ">", ","):
+                            continue
+                        _collect(arg)
 
             elif node.type in ("union_type", "intersection_type"):
                 # Union: A | B | C  (tree-sitter builds left-associatively)
@@ -611,7 +757,9 @@ class TypeScriptExtractor(BaseExtractor):
                     stub_name = self._get_node_text(name_node, source_bytes)
                     overloaded_names.add(stub_name)
                     # Accumulate return type tokens from this stub
-                    stub_return = self._extract_return_type(member, source_bytes)
+                    stub_return = self._resolve_this_return_type(
+                        self._extract_return_type(member, source_bytes), class_name
+                    )
                     existing = overload_stub_types.get(stub_name, [])
                     seen_in_existing = set(existing)
                     for t in extract_associated_types(stub_return, LANGUAGE):
@@ -664,7 +812,23 @@ class TypeScriptExtractor(BaseExtractor):
 
             # Merge stub types (more typed) with the concrete impl return type, deduplicating.
             # Stubs come first since the implementation body often has `any` or no return annotation.
-            impl_types = extract_associated_types(self._extract_return_type(member, source_bytes), LANGUAGE)
+            return_type_text = self._resolve_this_return_type(
+                self._extract_return_type(member, source_bytes), class_name
+            )
+            if return_type_text:
+                impl_types = extract_associated_types(return_type_text, LANGUAGE)
+            else:
+                # No explicit annotation — infer from `return ... as Type` in the body.
+                # Filter class/method type-parameter names here ONLY: they're artifacts
+                # of resolving local type aliases (e.g. `type FullState = MergedAgentState<Types>`
+                # → ["MergedAgentState", "Types"], where "Types" is just the placeholder).
+                # Explicit annotations are left untouched — `Bag` in `GetInterruptType<Bag>`
+                # is a real associated type, not noise, even though `Bag` is also the
+                # class's own generic parameter.
+                inferred_types = self._infer_return_type_from_body(member, source_bytes)
+                type_param_names = self._collect_type_param_names(class_node, member, source_bytes=source_bytes)
+                impl_types = [t for t in inferred_types if t not in type_param_names]
+            
             stub_types = overload_stub_types.get(method_name, [])
             seen_merged: set[str] = set(stub_types)
             merged_types = list(stub_types)

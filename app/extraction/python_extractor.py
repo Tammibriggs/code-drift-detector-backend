@@ -73,6 +73,16 @@ class PythonExtractor(BaseExtractor):
         if return_node:
             return self._get_node_text(return_node, source_bytes).strip()
         return None
+    
+    def _resolve_self_return_type(self, type_text: str | None, class_name: str) -> str | None:
+        """
+        Replace bare 'Self' references in a return type annotation with the
+        enclosing class name, so `-> Self` resolves to the actual class instead
+        of a literal "Self" token. Handles nested forms too, e.g. `Optional[Self]`.
+        """
+        if not type_text:
+            return type_text
+        return re.sub(r'\bSelf\b', class_name, type_text)
 
     def _extract_function_signature(self, node, source_bytes: bytes) -> str:
         """Build a readable function signature including parameters and return type."""
@@ -433,7 +443,7 @@ class PythonExtractor(BaseExtractor):
         return False
 
     def _collect_overloaded_names_from_body(
-        self, body_node, source_bytes: bytes
+        self, body_node, source_bytes: bytes, class_name: str
     ) -> tuple[set[str], dict[str, list[str]]]:
         """
         Scan a class body and return:
@@ -458,7 +468,9 @@ class PythonExtractor(BaseExtractor):
                         stub_name = self._get_node_text(name_node, source_bytes)
                         overloaded.add(stub_name)
                         # Accumulate return type tokens from this stub
-                        stub_return = self._extract_return_type(func_def, source_bytes)
+                        stub_return = self._resolve_self_return_type(
+                            self._extract_return_type(func_def, source_bytes), class_name
+                        )
                         existing = stub_types.get(stub_name, [])
                         seen_in_existing = set(existing)
                         for t in extract_associated_types(stub_return, LANGUAGE):
@@ -698,7 +710,7 @@ class PythonExtractor(BaseExtractor):
 
         # Pre-scan: collect method names that have @overload stubs in this class body,
         # and accumulate their return type tokens for merging into the concrete impl.
-        overloaded_names, overload_stub_types = self._collect_overloaded_names_from_body(body, source_bytes)
+        overloaded_names, overload_stub_types = self._collect_overloaded_names_from_body(body, source_bytes, class_name)
 
         for child in body.children:
             if child.type == "decorated_definition":
@@ -734,7 +746,10 @@ class PythonExtractor(BaseExtractor):
                 continue
 
             # Merge stub types (more specific) with impl return type, deduplicating
-            impl_types = extract_associated_types(self._extract_return_type(child, source_bytes), LANGUAGE)
+            return_type_text = self._resolve_self_return_type(
+                self._extract_return_type(child, source_bytes), class_name
+            )
+            impl_types = extract_associated_types(return_type_text, LANGUAGE)
             stub_types = overload_stub_types.get(method_name, [])
             seen_merged: set[str] = set(stub_types)
             merged_types = list(stub_types)

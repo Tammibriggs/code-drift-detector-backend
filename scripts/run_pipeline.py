@@ -29,11 +29,14 @@ from app.doc_extraction.post_processing import refine_context_references
 from app.doc_extraction.post_processing import resolve_cross_page_variables
 from app.doc_extraction.post_processing import resolve_inline_package_uris, reverse_no_package_type_labels
 from app.doc_extraction.post_processing import extract_page_languages
-from app.doc_extraction.post_processing import prune_ungrounded_references, resolve_parameter_parents_with_llm
+from app.doc_extraction.post_processing import prune_ungrounded_references, resolve_parameter_parents_with_llm, prune_unresolved_param_refs_from_immediate
+from app.doc_extraction.post_processing import resolve_single_activation_parameters
+from app.reconciliation.entity_indices import build_entity_indices, build_cid_to_context_entities
 from app.extraction.post_processing import process_aliases_and_reexports
 from scripts.evaluate import evaluate as run_evaluation
 from app.doc_extraction.builtin_filter import filter_builtin_references
 from app.constants import PACKAGE_FILES
+from rich import print
 
 EXTRACTORS = [
     TypeScriptExtractor(),
@@ -67,6 +70,7 @@ def extract_code_entities(src_path: Path) -> List[Dict[str, Any]]:
                 all_files_for_map.append({"path": rel_path, "content_bytes": file_path.read_bytes()})
             except Exception:
                 pass
+    
     package_map = build_package_map(all_files_for_map)
 
     for file_path, rel_path in files_to_scan:
@@ -142,9 +146,9 @@ async def main():
     parser.add_argument("--gt", default="langchain_ground_truth.json", help="Path to ground truth JSON file for evaluation")
     parser.add_argument("--eval-report", default="evaluation_report.log", help="Path to evaluation report file")
     parser.add_argument("--language", help="Override primary language for stdlib filtering")
-    parser.add_argument("--skip-llm", action="store_true", help="Skip LLM parameter resolution")
+    parser.add_argument("--allow-llm", action="store_true", help="Skip LLM parameter resolution")
     parser.add_argument(
-        "--reuse-refs",
+        "--cached-refs",
         action="store_true",
         help="Reuse extracted_doc_refs.json if it exists instead of re-extracting doc refs"
     )
@@ -161,6 +165,12 @@ async def main():
     entities = extract_code_entities(src_path)
     print(f"Extracted {len(entities)} code entities.")
     
+    # Build all entity-derived indices once — shared across every step that needs them.
+    # This avoids rebuilding CandidateFinder, name/alias maps, and hierarchy indices
+    # separately inside reverse_no_package_type_labels, the parameter resolution steps,
+    # and the main reconciliation resolver.
+    entity_indices = build_entity_indices(entities)
+    
     # Attempt to auto-detect languages
     languages: set[str] = set()
     if args.language:
@@ -175,7 +185,7 @@ async def main():
 
     doc_refs_file = Path("extracted_doc_refs.json")
 
-    if args.reuse_refs and doc_refs_file.exists():
+    if args.cached_refs and doc_refs_file.exists():
         print(f"\nStep 2: Loading doc references from {doc_refs_file}...")
 
         with open(doc_refs_file, "r", encoding="utf-8") as f:
@@ -229,7 +239,7 @@ async def main():
         # ====================================================================
         # Step 3.8 Reverse Function Parameters Type-like Refs without Package
         # ====================================================================
-        reverse_no_package_type_labels(doc_refs, entities)
+        reverse_no_package_type_labels(doc_refs, entities, entity_indices=entity_indices)
 
         # ============================================================
         # Step 3.9: Ungrounded references Filter
@@ -249,18 +259,44 @@ async def main():
         refine_context_references(doc_refs)
         print("  Context spheres deduplicated and normalized.")
 
+        # Build the context-entity index after context refinement, since refine_context_references
+        # finalises the doc_refs that the index is keyed on (packageURIs, rawText, etc.).
+        doc_refs_by_id = {ref["_id"]: ref for ref in doc_refs if "_id" in ref}
+        cid_to_context_entities = build_cid_to_context_entities(doc_refs_by_id, entity_indices)
+
+        # ============================================================
+        # Step 3.94: Heuristic single-activation parameter resolution
+        # (No LLM, no page threshold — resolves unambiguous cases first)
+        # ============================================================
+        print("\nStep 3.94: Resolving single-activation parameters (heuristic)...")
+        heuristic_resolved, pre_resolved_ids = resolve_single_activation_parameters(
+            doc_refs, entity_indices, cid_to_context_entities
+        )
+        if heuristic_resolved > 0:
+            print(f"  Heuristically resolved {heuristic_resolved} single-activation parameter(s).")
+
         # ============================================================
         # Step 3.95: Resolving local parameter parents with LLM
         # ============================================================
-        if not args.skip_llm:
+        if args.allow_llm:
             print("\nStep 3.95: Resolving local parameter parents with LLM...")
-            resolved_params = await resolve_parameter_parents_with_llm(doc_refs)
+            resolved_params = await resolve_parameter_parents_with_llm(
+                doc_refs, entities,
+                entity_indices=entity_indices,
+                cid_to_context_entities=cid_to_context_entities,
+                pre_resolved_param_ids=pre_resolved_ids,
+            )
             if resolved_params > 0:
                 print(f"  Resolved {resolved_params} local parameter parent reference(s).")
 
+        prune_unresolved_param_refs_from_immediate(doc_refs)
 
     print(f"\nStep 4: Resolving references...")
-    results = await resolve_doc_references(doc_refs, entities, languages=languages, use_llm_fallback=False)
+    results = await resolve_doc_references(
+        doc_refs, entities,
+        entity_indices=entity_indices,
+        cid_to_context_entities=cid_to_context_entities if not args.cached_refs else None,
+    )
 
     doc_refs_by_id = {ref.get("_id"): ref for ref in doc_refs if ref.get("_id")}
 
@@ -332,7 +368,7 @@ async def main():
             ctx = c_ref["context"].copy()
             for key in ["immediate", "local", "global"]:
                 if key in ctx:
-                    ctx[key] = [id_to_text.get(tid) for tid in ctx[key]]
+                    ctx[key] = [f"{id_to_text.get(tid)} | {tid}" for tid in ctx[key]]
             c_ref["context"] = ctx
             
         if "parent" in c_ref and c_ref["parent"]:
@@ -354,7 +390,7 @@ async def main():
     try:
         with open("extracted_doc_refs.json", "w") as f:
             json.dump(doc_refs, f, indent=2)
-        with open("extracted_doc_refs_review.json", "w") as f:
+        with open("extracted_doc_refs_view.json", "w") as f:
             json.dump(clean_doc_refs, f, indent=2)
     except OSError:
         with open("/tmp/extracted_doc_refs.json", "w") as f:

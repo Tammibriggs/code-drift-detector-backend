@@ -2,6 +2,8 @@ from typing import OrderedDict
 from app.constants import CUSTOM_FRAMEWORK_EXTENSIONS
 import tree_sitter_languages
 from app.reconciliation.candidate_finder import CandidateFinder
+from app.reconciliation.filters.context import find_activating_context_ids
+from app.reconciliation.entity_indices import EntityIndices, build_entity_indices, build_cid_to_context_entities
 from typing import List, Dict, Any, Optional
 from collections import Counter
 from app.doc_extraction.extractor import _get_framework
@@ -26,11 +28,36 @@ def refine_context_references(doc_refs: List[Dict[str, Any]]):
     If a reference has a rootParentId, the packageURIs are fetched from the root reference.
     """
     refs_by_id = {ref["_id"]: ref for ref in doc_refs}
+
+    def page_key(ref: Dict[str, Any]) -> Any:
+        return ref.get("docPageId") or ref.get("filePath")
+
+    code_block_child_context: dict[tuple, list] = {}
+    for ref in doc_refs:
+        parent_id = ref.get("parent")
+        if ref.get("parent") and ref.get("rawText") and refs_by_id.get(parent_id):
+            name = ref["rawText"].split("(")[0].strip().lower()
+            code_block_child_context.setdefault((name, page_key(ref)), []).append(parent_id)
     
     for ref in doc_refs:
         ctx = ref.get("context", {})
         if not ctx:
             continue
+        ref_raw = ref.get("rawText") or ""
+        ref_name = ref_raw.split('(')[0].strip()
+
+        if (ref.get("extractionSource") == "inline_code" 
+            and ref.get("probableKind") in ("unknown", "callable") 
+            and not ref.get('parent')
+            and not ref.get("packageURIs")
+            ):
+                ref_accumulated_context = list(set(code_block_child_context.get((ref_name.lower(), page_key(ref)), [])))
+                target_idx = ref.get('extractionIndex', 0)
+                id_to_index = {id: refs_by_id.get(id).get("extractionIndex") for id in ref_accumulated_context if refs_by_id.get(id)}
+                ref_accumulated_context.sort(key=lambda tid: abs(id_to_index[tid] - target_idx))
+                ctx["immediate"] = ref_accumulated_context
+                ctx["local"] = []
+                ctx["global"] = []
 
         # Rule 1: Refs that already carry their own packageURIs are root
         # references and can be resolved directly — no context is needed.
@@ -125,19 +152,11 @@ def refine_context_references(doc_refs: List[Dict[str, Any]]):
                     )
 
                     return not has_callback_param_scope
-                # if c_ref.get("firstSegment") and c_ref.get("is_last"):
-                #     root_id = c_ref.get("rootParentId")
-                #     root_ref = refs_by_id.get(root_id) if root_id else None
-                #     if (root_ref and root_ref.get("packageURIs")) or c_ref.get("packageURIs"):
-                #         return True
                 return False
 
-            ctx["immediate"] = [cid for cid in ctx.get("immediate", []) if _should_retain(cid)]
             ctx["local"] = [cid for cid in ctx.get("local", []) if _should_retain(cid)]
             ctx["global"] = [cid for cid in ctx.get("global", []) if _should_retain(cid)]
 
-        ref_raw = ref.get("rawText") or ""
-        ref_name = ref_raw.split('(')[0].strip()
 
         seen_keys = set() # Set of (normalized_name, first_packageURI)
         new_ctx = {
@@ -560,8 +579,13 @@ def resolve_inline_package_uris(doc_refs: List[Dict[str, Any]]) -> int:
 
     return enriched_count
 
-def reverse_no_package_type_labels(doc_refs: List[Dict[str, Any]], entities: list[dict]):
-    finder = CandidateFinder(entities)
+def reverse_no_package_type_labels(
+    doc_refs: List[Dict[str, Any]],
+    entities: list[dict],
+    entity_indices: EntityIndices | None = None,
+):
+    # Reuse a shared CandidateFinder when provided; build one locally as fallback
+    finder = entity_indices.finder if entity_indices is not None else CandidateFinder(entities)
 
     for ref in doc_refs:
         raw_text = ref.get("rawText", "")
@@ -645,7 +669,9 @@ def prune_unsubstantiated_inline_references(doc_refs: List[Dict[str, Any]]) -> L
             ref["rawText"].split("(")[0].strip().lower()
             for ref in page_refs
             if ref.get("parent")
-            and ref.get("extractionSource") == "code_block"
+            and refs_by_id.get(ref.get("parent"))
+            and refs_by_id.get(ref.get("parent")).get('probableKind') != 'unknown'
+            # and ref.get("extractionSf ref.get("pareource") == "code_block"
             and ref.get("rawText")
         }
 
@@ -712,8 +738,6 @@ def prune_ungrounded_references(doc_refs: List[Dict[str, Any]], entities: List[D
     Elimination cascades to descendants via rootParentId, and pruned IDs are
     scrubbed from the context spheres of all remaining references.
     """
-
-    prune_unsubstantiated_inline_references(doc_refs)
     
     project_package_uris = set({e.get("packageURI") for e in entities if e.get("packageURI")})
     
@@ -882,15 +906,400 @@ def get_usage_properties(target_id: str, children_by_parent_id: dict, max_props:
             break
     return props
     
-async def resolve_parameter_parents_with_llm(doc_refs: List[Dict[str, Any]]) -> int:
+def _apply_resolved_mapping(
+    resolved_mapping: dict[str, int],
+    unique_candidates: list[dict],
+    refs_by_id: dict[str, dict],
+    children_by_parent_id: dict[str, list],
+    page_refs: list[dict],
+    pre_resolved_param_ids: set[str] | None = None,
+) -> int:
+    """Apply a param_id → candidate_index mapping to repoint children.
+    
+    For each resolved parameter, every child reference is redirected directly
+    to the resolved candidate (collapsing param -> child into candidate -> child),
+    stale param IDs are swapped out of immediate contexts, and rootParentId is
+    propagated to all descendants.
+    
+    If pre_resolved_param_ids is provided, param_ids in that set are skipped
+    (they were already resolved by an earlier heuristic step).
+    
+    Returns the count of parameters whose children were successfully repointed.
+    """
+    # Build immediate-context leak index for this page:
+    # inline_code/unknown/no-packageURIs refs whose "immediate" context still
+    # references a target parameter ID. These need the stale ID swapped out.
+    immediate_leak_refs_by_param_id: dict[str, list] = defaultdict(list)
+    for ref in page_refs:
+        if (
+            ref.get("extractionSource") == "inline_code"
+            and ref.get("probableKind") == "unknown"
+            and not ref.get("packageURIs")
+        ):
+            for cid in ref.get("context", {}).get("immediate", []):
+                immediate_leak_refs_by_param_id[cid].append(ref)
+
+    # Build a children index for O(1) descendant lookup during propagation
+    children_map: dict[str, list] = defaultdict(list)
+    for ref in page_refs:
+        if ref.get("parent"):
+            children_map[ref["parent"]].append(ref)
+
+    resolved_count = 0
+    for param_id, cand_idx in resolved_mapping.items():
+        # Skip params already handled by the heuristic step
+        if pre_resolved_param_ids and param_id in pre_resolved_param_ids:
+            continue
+
+        if cand_idx < 0 or cand_idx >= len(unique_candidates):
+            continue
+        candidate = unique_candidates[cand_idx]
+        cand_ref = refs_by_id.get(candidate["_id"])
+        if not cand_ref:
+            continue
+
+        # Swap/remove stale param_id from any leaked "immediate" contexts on this page
+        for leak_ref in immediate_leak_refs_by_param_id.get(param_id, []):
+            immediate_ids = leak_ref["context"]["immediate"]
+            if cand_ref["_id"] in immediate_ids:
+                immediate_ids[:] = [cid for cid in immediate_ids if cid != param_id]
+            else:
+                immediate_ids[:] = [
+                    cand_ref["_id"] if cid == param_id else cid
+                    for cid in immediate_ids
+                ]
+
+        children_of_param = children_by_parent_id.get(param_id, [])
+        if not children_of_param:
+            continue
+
+        new_root_parent_id = cand_ref.get("rootParentId") or cand_ref["_id"]
+
+        for child_ref in children_of_param:
+            # Re-point this child directly to the candidate, skipping the parameter
+            # entirely (no duplicate candidate->param->child path)
+            child_ref["parent"] = cand_ref["_id"]
+            child_ref['context']['immediate'] = [cand_ref["_id"]]
+            child_ref['context']['local'] = []
+            child_ref['context']['global'] = []
+            child_ref["rootParentId"] = new_root_parent_id
+
+            # Propagate updated rootParentId to this child's own descendants.
+            # visited guards against cycles in the parent graph.
+            visited: set[str] = set()
+            to_update = [child_ref["_id"]]
+            while to_update:
+                curr_id = to_update.pop()
+                if curr_id in visited:
+                    continue
+                visited.add(curr_id)
+                for descendant in children_map[curr_id]:
+                    descendant["rootParentId"] = new_root_parent_id
+                    to_update.append(descendant["_id"])
+
+        resolved_count += 1
+
+    return resolved_count
+
+
+def resolve_single_activation_parameters(
+    doc_refs: List[Dict[str, Any]],
+    entity_indices: EntityIndices,
+    cid_to_context_entities: dict[str, list[dict]],
+) -> tuple[int, set[str]]:
+    """Heuristic step: resolve target parameters with an unambiguous activating context.
+    
+    Unlike resolve_parameter_parents_with_llm, this step:
+    - Requires no LLM call — uses the context filter activation directly
+    - Has no page-level threshold (processes all pages regardless of child count)
+    - Resolves targets in two unambiguous cases:
+        1. Exactly one activating context ID (single-activation)
+        2. Multiple activating context IDs that all produce the same candidate set
+           (all-agree case — multiple contexts converge on the same answer)
+      In both cases the target is resolved to the first activating context ID.
+    
+    Returns:
+        (resolved_count, pre_resolved_param_ids) where pre_resolved_param_ids is
+        the set of param_ids that were resolved here, so the LLM step can include
+        them as signal without re-applying their mapping.
+    """
+    logger = logging.getLogger(__name__)
+
+    # Map all references by ID and group by page
+    refs_by_id = {ref["_id"]: ref for ref in doc_refs if "_id" in ref}
+    children_by_parent_id: dict[str, list] = defaultdict(list)
+    for ref in doc_refs:
+        if ref.get("parent"):
+            children_by_parent_id[ref["parent"]].append(ref)
+
+    refs_by_page: dict[str, list] = {}
+    for ref in doc_refs:
+        # Support both run_pipeline (filePath) and orchestrator (docPageId) contexts
+        path = ref.get("filePath") or str(ref.get("docPageId") or "")
+        if path:
+            refs_by_page.setdefault(path, []).append(ref)
+
+    # Target condition: child whose parent is an unknown local parameter/variable
+    def is_target_child(ref: dict) -> bool:
+        parent_id = ref.get("parent")
+        if not parent_id:
+            return False
+        p_ref = refs_by_id.get(parent_id)
+        root_parent = refs_by_id.get(ref.get("rootParentId"))
+        has_callback_param_scope = (
+            ref.get("callbackParamScope")
+            or (root_parent and root_parent.get("callbackParamScope"))
+        )
+        return (
+            p_ref is not None
+            and p_ref.get("rawText") == p_ref.get("firstSegment")
+            and p_ref.get("probableKind") == "unknown"
+            and p_ref.get("extractionSource") == "code_block"
+        ) and not has_callback_param_scope
+
+    total_resolved = 0
+    pre_resolved_param_ids: set[str] = set()
+
+    for file_path, page_refs in refs_by_page.items():
+        matching_children = [r for r in page_refs if is_target_child(r)]
+        if not matching_children:
+            continue
+
+        target_param_ids = [r["parent"] for r in matching_children]
+        target_params = [refs_by_id[pid] for pid in target_param_ids if pid in refs_by_id]
+        if not target_params:
+            continue
+
+        # --- Pre-computation pass ---
+        # Compute activating context data for every target param on this page upfront.
+        # This lets Case 3 aggregate sibling data without a second scan.
+        # activating_data[param_id] = (union_activating, candidates_by_activating_cid)
+        activating_data: dict[str, tuple[set[str], dict[str, frozenset]]] = {}
+        for tp in target_params:
+            param_id = tp["_id"]
+            direct_children = [r for r in matching_children if r.get("parent") == param_id]
+
+            cands_by_cid: dict[str, frozenset] = {}
+            union_act: set[str] = set()
+            for child in direct_children:
+                child_candidates = entity_indices.finder.find_candidates(
+                    child["rawText"],
+                    child.get("extractionSource", ""),
+                    code_block_language=child.get("codeBlockLanguage"),
+                    package_uris=child.get("packageURIs") or [],
+                    page_languages=child.get("pageLanguages") or [],
+                    line_start=child.get("lineStart", 0),
+                    probable_kind=child.get("probableKind"),
+                    ref_parent=refs_by_id.get(child.get("parent")),
+                )
+                if not child_candidates:
+                    continue
+                # activating maps cid -> frozenset of entity_ids matched by the context filter
+                activating = find_activating_context_ids(
+                    child_candidates,
+                    child,
+                    refs_by_id,
+                    entity_indices.all_entities_map,
+                    cid_to_context_entities=cid_to_context_entities,
+                    class_to_descendants=entity_indices.class_to_descendants,
+                )
+                for cid, matched_ids in activating.items():
+                    existing = cands_by_cid.get(cid)
+                    cands_by_cid[cid] = existing | matched_ids if existing is not None else matched_ids
+                union_act |= activating.keys()
+
+            activating_data[param_id] = (union_act, cands_by_cid)
+
+        def _is_sibling_param(ref: dict, tp: dict) -> bool:
+            """Return True if ref is another usage of the same parameter as tp
+            in the same function body — using the same matching logic as the
+            propagation block below."""
+            if not ref.get("functionParamScope") or not tp.get("functionParamScope"):
+                return False
+            ref_id = ref.get("_id")
+            param_id = tp.get("_id")
+            if ref_id == param_id:
+                return False
+            return (
+                ref.get("codeBlockTags") == tp.get("codeBlockTags")
+                and ref.get("rawText") == tp.get("rawText")
+                and ref.get("functionParamScope", {}).get("functionName")
+                    == tp.get("functionParamScope", {}).get("functionName")
+            ) or (
+                ref.get("typeAnnotation") == tp.get("typeAnnotation")
+            )
+
+        # --- Resolution pass ---
+        for tp in target_params:
+            param_id = tp["_id"]
+            if param_id in pre_resolved_param_ids:
+                continue
+
+            union_activating, candidates_by_activating_cid = activating_data.get(
+                param_id, (set(), {})
+            )
+
+            activating_cid: str | None = None
+
+            # Case 1: exactly one activating context ID — unambiguously resolved.
+            if len(union_activating) == 1:
+                activating_cid = next(iter(union_activating))
+
+            # Case 2: multiple activating IDs but all produce the same candidate set.
+            elif union_activating:
+                candidate_sets = list(candidates_by_activating_cid.values())
+                if len(set(candidate_sets)) == 1:
+                    activating_cid = next(iter(union_activating))
+                    logger.debug(
+                        f"Heuristic (Case 2): {len(union_activating)} activating contexts "
+                        f"all agree on the same candidates for param "
+                        f"'{tp.get('rawText')}' on {file_path}"
+                    )
+
+            # Case 3: find the activating context IDs that appear across ALL sibling
+            # usages of the same parameter in the same function body (intersection).
+            # A CID that activates in every usage is the most reliable signal.
+            # After intersecting, apply the same single-or-agree logic:
+            #   • 1 CID in intersection → resolve to it
+            #   • multiple → check if they all produce the same candidate set
+            if activating_cid is None:
+                sibling_params = [
+                    ref for ref in target_params if _is_sibling_param(ref, tp)
+                ]
+                if sibling_params:
+                    all_activating_sets: list[set[str]] = [union_activating]
+                    for sib in sibling_params:
+                        sib_union, _ = activating_data.get(sib["_id"], (set(), {}))
+                        all_activating_sets.append(sib_union)
+
+                    # Vote by rawText, not by raw CID string. Each usage (set) casts at
+                    # most one vote per distinct rawText, so a set with duplicate CIDs
+                    # sharing the same rawText doesn't inflate the count.
+                    text_votes: Counter[str] = Counter()
+                    text_to_cids: dict[str, set[str]] = {}
+
+                    for cid_set in all_activating_sets:
+                        texts_in_this_set = set()
+                        for ref_id in cid_set:
+                            ref = refs_by_id.get(ref_id)
+                            if not ref:
+                                continue
+                            raw_text = ref.get("rawText").split("(")[0].strip()
+                            if raw_text is None:
+                                continue
+                            text_to_cids.setdefault(raw_text, set()).add(ref_id)
+                            texts_in_this_set.add(raw_text)
+                        text_votes.update(texts_in_this_set)
+
+                    # print(text_to_cids, text_votes)
+
+                    if text_votes:
+                        max_votes = max(text_votes.values())
+                        top_texts = [t for t, v in text_votes.items() if v == max_votes]
+
+                        if len(top_texts) == 1:
+                            # Clear winner by popularity — any CID mapping to this rawText is fine
+                            winning_text = top_texts[0]
+                            winning_cids = text_to_cids[winning_text]
+                            activating_cid = next(iter(winning_cids))
+                            logger.debug(
+                                f"Heuristic (Case 3 – majority): resolved param "
+                                f"'{tp.get('rawText')}' via rawText '{winning_text}' "
+                                f"({max_votes}/{len(all_activating_sets)} usages, "
+                                f"{len(winning_cids)} CID(s)) on {file_path}"
+                            )
+                        else:
+                            # Tie at the top — check whether all tied rawTexts resolve to
+                            # the same candidate set anyway.
+                            tied_cand_sets = []
+                            for text in top_texts:
+                                for cid in text_to_cids[text]:
+                                    for source in [candidates_by_activating_cid] + [
+                                        activating_data.get(sib["_id"], (set(), {}))[1]
+                                        for sib in sibling_params
+                                    ]:
+                                        if cid in source:
+                                            tied_cand_sets.append(source[cid])
+                            if tied_cand_sets and len(set(tied_cand_sets)) == 1:
+                                # All tied options agree — pick any representative CID
+                                activating_cid = next(iter(text_to_cids[top_texts[0]]))
+                                logger.debug(
+                                    f"Heuristic (Case 3 – tie/agree): {len(top_texts)} tied "
+                                    f"rawTexts all agree on candidates for param "
+                                    f"'{tp.get('rawText')}' on {file_path}"
+                                )
+
+            if activating_cid is None:
+                continue
+
+            # Validate the activating context ID is a proper candidate ref
+            cand_ref = refs_by_id.get(activating_cid)
+            if not cand_ref or cand_ref.get("rootParentId") is None:
+                continue
+
+            # Build a minimal unique_candidates list + resolved_mapping for apply step
+            unique_candidates = [{
+                "_id": cand_ref["_id"],
+                "rawText": cand_ref.get("rawText"),
+            }]
+
+            resolved_mapping = {param_id: 0}  # Only one candidate at index 0
+
+            # Also resolve all sibling usages of the parameter in the same function
+            # body to the same candidate (propagation step).
+            for ref in target_params:
+                ref_id = ref.get('_id')
+                if ref.get("functionParamScope") and tp.get("functionParamScope"):
+                    if (ref_id != param_id
+                        and ref.get("codeBlockTags") == tp.get("codeBlockTags") 
+                        and (ref.get('rawText') == tp.get('rawText') 
+                            and ref.get("functionParamScope").get("functionName") == tp.get("functionParamScope").get("functionName")
+                            )
+                            or (ref.get("typeAnnotation") == tp.get("typeAnnotation")
+                            )
+                    ):
+                        if ref_id in pre_resolved_param_ids:
+                            continue
+
+                        pre_resolved_param_ids.add(ref_id)
+                        resolved_mapping.setdefault(ref_id, 0)
+
+            resolved = _apply_resolved_mapping(
+                resolved_mapping,
+                unique_candidates,
+                refs_by_id,
+                children_by_parent_id,
+                page_refs,
+            )
+
+            if resolved:
+                pre_resolved_param_ids.add(param_id)
+                total_resolved += resolved
+                logger.debug(
+                    f"Heuristic: resolved param '{tp.get('rawText')}' "
+                    f"→ '{cand_ref.get('rawText')}' on {file_path}"
+                )
+
+    if total_resolved:
+        logger.info(f"Heuristic single-activation resolution: resolved {total_resolved} parameter(s)")
+
+    return total_resolved, pre_resolved_param_ids
+
+
+async def resolve_parameter_parents_with_llm(doc_refs: List[Dict[str, Any]], entities: List[Dict[str, Any]], entity_indices: EntityIndices | None = None, cid_to_context_entities: dict[str, list[dict]] | None = None, pre_resolved_param_ids: set[str] | None = None) -> int:
     """
         Scans doc_refs, identifies target pages with >= 10 references whose parent
         is an unknown local parameter/variable, and batches those references
         to LLM to find their true parent references (e.g. history).
         Updates parent links and propagates rootParentId values to all descendants.
     """
-
     logger = logging.getLogger(__name__)
+    matching_children_threshold = 7
+
+    # Use shared pre-built indices when provided; build locally as fallback so
+    # the function still works when called standalone (e.g. directly in tests).
+    if entity_indices is None:
+        entity_indices = build_entity_indices(entities)
 
     # 1. Map all references by ID for quick access
     refs_by_id = {ref["_id"]: ref for ref in doc_refs if "_id" in ref}
@@ -903,14 +1312,25 @@ async def resolve_parameter_parents_with_llm(doc_refs: List[Dict[str, Any]]) -> 
         if ref.get("parent"):
             children_by_parent_id[ref["parent"]].append(ref)
 
-    # 2. Group references by page (using filePath)
+    # 2. Group references by page (filePath in run_pipeline, docPageId in orchestrator)
     refs_by_page = {}
     for ref in doc_refs:
-        path = ref.get("filePath")
+        # Support both run_pipeline (filePath) and orchestrator (docPageId) contexts
+        path = ref.get("filePath") or str(ref.get("docPageId") or "")
         if path:
             refs_by_page.setdefault(path, []).append(ref)
 
     total_resolved = 0
+
+    # Build (or reuse) the cid_to_context_entities index.
+    # We don't mutate it here so no need to copy.
+    if cid_to_context_entities is None:
+        cid_to_context_entities = build_cid_to_context_entities(refs_by_id, entity_indices)
+
+    # Convenience aliases for the shared indices
+    _finder = entity_indices.finder
+    all_entities_map = entity_indices.all_entities_map
+    _class_to_descendants = entity_indices.class_to_descendants
 
     # Single normalization helper used everywhere for language comparison
     def normalize_lang(lang: str) -> str:
@@ -965,9 +1385,9 @@ async def resolve_parameter_parents_with_llm(doc_refs: List[Dict[str, Any]]) -> 
         target_params = [refs_by_id[pid] for pid in target_param_ids if pid in refs_by_id]
 
         # We only run the LLM step if the page has 10 or more target children matching the condition
-        if len(matching_children) < 10:
+        if len(matching_children) < matching_children_threshold:
             continue
-
+        
         if not target_params:
             continue
 
@@ -1037,12 +1457,53 @@ async def resolve_parameter_parents_with_llm(doc_refs: List[Dict[str, Any]]) -> 
         if not code_blocks:
             continue
 
-        # 6. Build the candidate pool from each target's own context.
-        # context.local/global have already been pre-filtered upstream for
-        # language/framework relevance to that specific target's location
-        # in the code — far more precise than a page-wide language scan.
-        # The pool is the deduplicated union across all targets on the page;
-        # remaining filter needed here is rootParentId presence.
+        # 5.5. Pre-screen candidate pool via context filter activation on direct children.
+        # For each target parameter, find its direct children (e.g. msg.id, msg.text)
+        # and run each child through find_activating_context_ids using only the local
+        # and global context spheres. Only context IDs that activate a match (direct,
+        # ancestor, or descendant) are retained as candidates for that target parameter.
+        # Targets where no context IDs activate are excluded from the LLM call entirely.
+        activating_ids_by_param: dict[str, set[str]] = {}
+        # context_candidates = {}
+
+        for tp in target_params:
+            param_id = tp["_id"]
+            # Direct children of this target parameter
+            direct_children = [r for r in matching_children if r.get("parent") == param_id]
+
+            union_activating: set[str] = set()
+            for child in direct_children:
+                # Get code entity candidates for this child ref via the shared finder
+                child_candidates = _finder.find_candidates(
+                    child["rawText"],
+                    child.get("extractionSource", ""),
+                    code_block_language=child.get("codeBlockLanguage"),
+                    package_uris=child.get("packageURIs") or [],
+                    page_languages=child.get("pageLanguages") or [],
+                    line_start=child.get("lineStart", 0),
+                    probable_kind=child.get("probableKind"),
+                    ref_parent=refs_by_id.get(child.get("parent")),
+                )
+                if not child_candidates:
+                    continue
+
+                # activating maps cid -> frozenset of entity_ids matched by the context filter
+                activating = find_activating_context_ids(
+                    child_candidates,
+                    child,
+                    refs_by_id,
+                    all_entities_map,
+                    cid_to_context_entities=cid_to_context_entities,
+                    class_to_descendants=_class_to_descendants,
+                )
+                union_activating |= activating.keys()
+
+            activating_ids_by_param[param_id] = union_activating
+
+        # 6. Build the candidate pool from each target's own context,
+        # restricted to only the context IDs that activated the context filter
+        # during pre-screening (step 5.5). This shrinks the pool significantly
+        # before it reaches the LLM. Targets with no activating IDs are skipped.
         per_target_context_ids: list[list[str]] = []
         pool_ids_seen: set[str] = set()
         unique_candidates: list[dict] = []
@@ -1050,6 +1511,14 @@ async def resolve_parameter_parents_with_llm(doc_refs: List[Dict[str, Any]]) -> 
         for tp in target_params:
             ctx = tp.get("context") or {}
             raw_ids = list(ctx.get("local") or []) + list(ctx.get("global") or [])
+
+            # Restrict to activating context IDs only — no fallback if set is empty
+            activating_set = activating_ids_by_param.get(tp["_id"], set())
+            if not activating_set:
+                # No context IDs activated for this target — skip it entirely
+                per_target_context_ids.append([])
+                continue
+            raw_ids = [cid for cid in raw_ids if cid in activating_set]
 
             valid_ids_for_target = []
             for cid in raw_ids:
@@ -1118,7 +1587,7 @@ async def resolve_parameter_parents_with_llm(doc_refs: List[Dict[str, Any]]) -> 
 
 
         logger.info(f"Invoking batch LLM parent resolution for {len(targets_for_llm)} targets in {file_path}")
-
+        
         # logged_targets_for_llm = targets_for_llm.copy()
         # for target in logged_targets_for_llm:
         #     target.setdefault('candidates', [(unique_candidates[index].get('_id'), unique_candidates[index].get('rawText')) for index in target.get('valid_indices', [])])
@@ -1136,56 +1605,55 @@ async def resolve_parameter_parents_with_llm(doc_refs: List[Dict[str, Any]]) -> 
 
         logger.info(f"LLM returned mapping: {resolved_mapping}")
 
-        # Build a children index once per page for O(1) descendant lookup
-        children_map: dict[str, list] = defaultdict(list)
-        for ref in page_refs:
-            if ref.get("parent"):
-                children_map[ref["parent"]].append(ref)
-
-        # 8. Apply mapping.
-        # param_id is the placeholder parameter (e.g. "msg"); it is never a
-        # real entity, so it must not remain a parent in the tree. Every
-        # child the parameter currently has (id, text, attachments, ...) is
-        # redirected straight to the resolved candidate (e.g. "messages"),
-        # collapsing msg.id -> messages.id rather than leaving
-        # messages -> msg -> id. The parameter node's own "parent" field is
-        # left untouched — it's no longer part of the tree going forward,
-        # so there's nothing to update there.
-        for param_id, cand_idx in resolved_mapping.items():
-            if cand_idx < 0 or cand_idx >= len(unique_candidates):
-                continue
-            candidate = unique_candidates[cand_idx]
-            cand_ref = refs_by_id.get(candidate["_id"])
-            children_of_param = children_by_parent_id.get(param_id, [])
-            if not cand_ref or not children_of_param:
-                continue
-
-            new_root_parent_id = cand_ref.get("rootParentId") or cand_ref["_id"]
-
-            for child_ref in children_of_param:
-                # Re-point this child directly to the candidate, skipping
-                # the parameter entirely (no duplicate candidate->param->child
-                # path alongside a candidate->child path)
-                child_ref["parent"] = cand_ref["_id"]
-                child_ref['context']['immediate'] = [cand_ref["_id"]]
-                child_ref['context']['local'] = []
-                child_ref['context']['global'] = []
-                child_ref["rootParentId"] = new_root_parent_id
-
-                # Propagate updated rootParentId to this child's own
-                # descendants (e.g. if "id" itself had children).
-                # visited guards against cycles in the parent graph.
-                visited: set[str] = set()
-                to_update = [child_ref["_id"]]
-                while to_update:
-                    curr_id = to_update.pop()
-                    if curr_id in visited:
-                        continue
-                    visited.add(curr_id)
-                    for descendant in children_map[curr_id]:
-                        descendant["rootParentId"] = new_root_parent_id
-                        to_update.append(descendant["_id"])
-
-            total_resolved += 1
+        # 8. Apply mapping: repoint children to the resolved candidate,
+        # swap stale param IDs out of immediate contexts, and propagate
+        # rootParentId to all descendants. Pre-resolved params are skipped
+        # (they were already handled by resolve_single_activation_parameters).
+        total_resolved += _apply_resolved_mapping(
+            resolved_mapping,
+            unique_candidates,
+            refs_by_id,
+            children_by_parent_id,
+            page_refs,
+            pre_resolved_param_ids=pre_resolved_param_ids,
+        )
 
     return total_resolved
+
+def prune_unresolved_param_refs_from_immediate(doc_refs: List[Dict[str, Any]]) -> None:
+    """
+    Safety net for cases where the LLM parent-resolution step did not resolve
+    every target parameter (e.g. forced_unresolved targets, or an LLM call
+    that failed/returned a partial mapping).
+
+    For inline_code/unknown/no-packageURIs references — the same population
+    whose "immediate" context is populated from code_block_child_context in
+    refine_context_references — strips any id from "immediate" that still
+    points to an unresolved parameter reference (probableKind == "unknown"),
+    or that no longer resolves to any reference at all. This prevents stale
+    parameter placeholders from lingering in immediate context once parent
+    resolution is done.
+    """
+    refs_by_id = {ref["_id"]: ref for ref in doc_refs if "_id" in ref}
+
+    for ref in doc_refs:
+        if not (
+            ref.get("extractionSource") == "inline_code"
+            and ref.get("probableKind") == "unknown"
+            and not ref.get("packageURIs")
+        ):
+            continue
+
+        ctx = ref.get("context")
+        if not ctx:
+            continue
+
+        immediate_ids = ctx.get("immediate")
+        if not immediate_ids:
+            continue
+
+        ctx["immediate"] = [
+            cid for cid in immediate_ids
+            if (cand_ref := refs_by_id.get(cid)) is not None
+            and cand_ref.get("probableKind") != "unknown"
+        ]

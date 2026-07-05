@@ -19,6 +19,7 @@ class Settings(BaseSettings):
 
     # Frontend URL (for CORS)
     frontend_url: str = Field(default="http://localhost:3000", alias="FRONTEND_URL")
+    scan_execute_url: str = Field(default="http://localhost:3001", alias="QSTASH_SCAN_URL")
 
     # Server
     port: int = Field(default=3001, alias="PORT")
@@ -31,10 +32,14 @@ class Settings(BaseSettings):
     # LLM config
     gemini_api_key: str | None = Field(default=None, alias="GEMINI_API_KEY")
 
+    # QStash signing keys for webhook verification
+    qstash_current_signing_key: str | None = Field(default=None, alias="QSTASH_CURRENT_SIGNING_KEY")
+    qstash_next_signing_key: str | None = Field(default=None, alias="QSTASH_NEXT_SIGNING_KEY")
+
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",
-        "extra": "ignore",  # Ignore extra env vars like QSTASH keys
+        "extra": "ignore",  # Ignore extra env vars
     }
 
 

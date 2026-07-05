@@ -62,3 +62,8 @@ SUPPORTED_LANGUAGES = {
 } | set(FRAMEWORK_MAPPING.keys())
 
 CUSTOM_FRAMEWORK_EXTENSIONS = {'vue', 'svelte', 'astro', 'jsx', 'tsx'}
+
+# File extensions considered as documentation files
+DOC_EXTENSIONS = (".md", ".mdx")
+
+CODE_EXTENSIONS = (".ts", ".tsx", ".json", ".mts", ".cts", ".py", ".pyw", ".toml", ".java", ".go", ".mod")

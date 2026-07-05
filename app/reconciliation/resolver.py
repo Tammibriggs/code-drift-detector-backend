@@ -11,6 +11,13 @@ step (app.doc_extraction.builtin_filter) so those terms never reach this pipelin
 
 from dataclasses import dataclass
 from app.reconciliation.candidate_finder import CandidateFinder, Candidate
+from app.reconciliation.entity_indices import (
+    EntityIndices,
+    build_entity_indices,
+    build_cid_to_context_entities,
+    is_language_match as _is_language_match,
+    is_package_match as _is_package_match,
+)
 from app.reconciliation.filters.context import filter_by_context
 from app.reconciliation.filters.abstract import filter_by_abstract
 from app.reconciliation.filters.llm_fallback import llm_disambiguate_async, llm_check_stdlib_async
@@ -39,34 +46,15 @@ class ResolvedLink:
     is_stale: bool              # Whether the reference is stale (no match found)
     is_llm_stdlib: bool = False # Track missed stdlibs caught by the LLM
 
-def _is_language_match(code_block_language: str, page_languages: list[str], entity_lang: str) -> bool:
-    if code_block_language:
-        return entity_lang.lower() == code_block_language.lower()
-    if page_languages:
-        return entity_lang.lower() in (l.lower() for l in page_languages)
-    return True
-
-def _is_package_match(ref_pkg_uris, entity_package: str | None, re_exported_from: list[str] | None = None) -> bool:
-    # If no packageURIs on the ref, allow any entity
-    if not ref_pkg_uris:
-        return True
-    # Match if the entity's primary packageURI is a substring of any ref packageURI
-    if entity_package and any(entity_package in uri for uri in ref_pkg_uris):
-        return True
-    # Also match if any reExportedFrom entry is a substring of any ref packageURI.
-    # This allows e.g. `from "langchain"` to match an entity defined in `@langchain/core`
-    # that was re-exported by the `langchain` package.
-    if re_exported_from:
-        if any(pkg and any(pkg in uri for uri in ref_pkg_uris) for pkg in re_exported_from):
-            return True
-    return False
+# _is_language_match and _is_package_match are imported from entity_indices
+# and re-aliased with the underscore-prefixed names for internal use.
 
 
 async def resolve_doc_references(
     doc_refs: list[dict],
     entities: list[dict],
-    languages: set[str] | None = None,
-    use_llm_fallback: bool = True,
+    entity_indices: EntityIndices | None = None,
+    cid_to_context_entities: dict[str, list[dict]] | None = None,
 ) -> list[ResolvedLink]:
     """
     Run the reconciliation pipeline on a set of doc references.
@@ -90,129 +78,29 @@ async def resolve_doc_references(
     Returns:
         list of ResolvedLink results, one per doc reference
     """
-    # Build the candidate finder (Aho-Corasick automaton + fuzzy index)
-    finder = CandidateFinder(entities)
-    count = 0
+    # Use shared pre-built indices when provided; fall back to building locally
+    # so the function still works when called standalone (e.g. in tests).
+    if entity_indices is None:
+        entity_indices = build_entity_indices(entities)
 
-    # Build entity lookup for hierarchy checks
-    all_entities_map = {str(e["_id"]): e for e in entities}
+    finder = entity_indices.finder
+    all_entities_map = entity_indices.all_entities_map
+    class_to_descendants = entity_indices.class_to_descendants
+    count = 0
 
     # Map all doc refs by ID for context property lookups
     doc_refs_by_id = {ref.get("_id"): ref for ref in doc_refs if ref.get("_id")}
 
-    # ------------------------------------------------------------------
-    # Pre-computation: build indices used by filter_by_context so that
-    # the O(N×M) entity scan inside the filter runs only once total
-    # rather than once per (target-ref × context-sphere × context-id).
-    # ------------------------------------------------------------------
-
-    # Index: canonical entity name → list of entities with that name.
-    # Used to resolve a context ref's rawText to its matching entities in O(1).
-    name_to_entities: dict[str, list[dict]] = {}
-    for entity in entities:
-        ename = entity.get("name", "")
-        if ename:
-            name_to_entities.setdefault(ename, []).append(entity)
-
-    # Index: alias name → list of entities that carry that alias.
-    # Needed because a context ref may use the re-exported/aliased name
-    # rather than the entity's canonical name (e.g. FooBar for class Foo).
-    alias_to_entities: dict[str, list[dict]] = {}
-    for entity in entities:
-        for alias in entity.get("aliases", []):
-            if alias:
-                alias_to_entities.setdefault(alias, []).append(entity)
-
-    # Index: ancestor class name → list of descendant class names.
-    # Replaces the O(M) scan inside the descendant hierarchy check.
-    class_to_descendants: dict[str, list[str]] = {}
-    for entity in entities:
-        if entity.get("type") == "class":
-            for ancestor in entity.get("inheritanceChain", []):
-                class_to_descendants.setdefault(ancestor, []).append(entity.get("name", ""))
-
-    # Index: context ref ID → pre-filtered list of matching code entities.
-    # For each unique doc-ref ID that could appear in a context sphere we
-    # resolve it to its entities *once*, filtering by packageURIs as needed.
-    # The per-ref loop then does a trivial list-extend instead of a full scan.
-    cid_to_context_entities: dict[str, list[dict]] = {}
-    for cid, ctx_ref in doc_refs_by_id.items():
-        raw_text = ctx_ref.get("rawText", "")
-        name = raw_text.split("(")[0].strip()
-        if not name:
-            cid_to_context_entities[cid] = []
-            continue
-        ref_pkg_uris = ctx_ref.get("packageURIs") or []
-        code_block_language = ctx_ref.get("codeBlockLanguage", "")
-        page_languages = ctx_ref.get("pageLanguages") or []
-
-        # Match entities where the context ref name equals the canonical entity
-        # name OR appears in the entity's alias list (e.g. a re-exported class
-        # imported in the docs under a different name like FooBar for Foo).
-        # Use a dict keyed by entity _id to deduplicate across both lookups.
-        by_id: dict[str, dict] = {
-            str(e["_id"]): e for e in name_to_entities.get(name, [])
-        }
-        for e in alias_to_entities.get(name, []):
-            by_id.setdefault(str(e["_id"]), e)
-        entities = list(by_id.values())
-        matched = []
-        for entity in entities:
-            if not _is_language_match(code_block_language, page_languages, entity.get("language", "")) or not _is_package_match(ref_pkg_uris, 
-                entity.get("packageURI"), entity.get("reExportedFrom")
-            ):
-                continue
-            matched.append(entity)
-
-        # if name == 'compile' and ctx_ref.get('lineStart') == 670 and code_block_language == 'python':
-        #     print("compile:", cid, matched)
-        #     count += 1
-
-        # For non-type-like entities (like functions/methods) that don't have inheritance,
-        # lookup their associated types in name_to_entities and alias_to_entities, and use
-        # them in place of the matched non-type-like entities. This allows the hierarchy filter
-        # to correctly trace parent classes and descendants for those return types.
-        final_matched: dict[str, dict] = {}
-        for e in matched:
-            etype = e.get("type")
-            if etype in ("class", "interface", "type", "enum"):
-                # It's already a type-like entity; keep it
-                final_matched[str(e["_id"])] = e
-            else:
-                # Resolve return/entity_packageassociated types for functions and methods
-                for assoc_name in e.get("associatedType", []):
-                    if not assoc_name:
-                        continue
-                    # Find all entities for the associated type
-                    assoc_entities: dict[str, dict] = {}
-                    for ae in name_to_entities.get(assoc_name, []):
-                        assoc_entities[str(ae["_id"])] = ae
-                    for ae in alias_to_entities.get(assoc_name, []):
-                        assoc_entities.setdefault(str(ae["_id"]), ae)
-
-                    package_assoc_entities: dict[str, dict] = {ae_id: ae for ae_id, ae in assoc_entities.items() if _is_package_match(ref_pkg_uris, 
-                        ae.get("packageURI"), ae.get("reExportedFrom")
-                    )}
-
-                    assoc_entities = package_assoc_entities if package_assoc_entities else assoc_entities
-
-                    # if name == 'compile' and ctx_ref.get('lineStart') == 670 and code_block_language == 'python':
-                    #     print("Here:", assoc_name, "Package:", ref_pkg_uris, assoc_entities,)
-                    #     count += 1
-
-                    for ae_id, ae in assoc_entities.items():
-                        # Only keep type-like entities (classes, interfaces, types, enums)
-                        if ae.get("type") in ("class", "interface", "type", "enum") and _is_language_match(code_block_language, page_languages, ae.get("language", "")):
-                            # if name == 'compile' and ctx_ref.get('lineStart') == 670 and code_block_language == 'python':
-                            #     print("Here:", ae)
-                            #     count += 1
-                            final_matched[ae_id] = ae 
-                           
-                            
-        cid_to_context_entities[cid] = list(final_matched.values())
-        # if name == 'compile' and ctx_ref.get('lineStart') == 670 and code_block_language == 'python':
-        #     print(name, cid, final_matched)
-        #     count += 1
+    # Build (or reuse) the context-ref-ID → code entities index.
+    # The resolver mutates this dict during its main loop (adding candidatePackages
+    # to matched entities). To avoid corrupting the caller's shared copy we work on
+    # a shallow copy — the mutation is additive (setdefault on entity dicts that are
+    # shared objects anyway) so a shallow copy is sufficient.
+    if cid_to_context_entities is None:
+        cid_to_context_entities = build_cid_to_context_entities(doc_refs_by_id, entity_indices)
+    else:
+        # Shallow-copy so resolver mutations don't affect the caller's version
+        cid_to_context_entities = dict(cid_to_context_entities)
     # ====================================================================
     # Main Reconciliation Loop
     # Now run the full filter pipeline on ALL doc refs.
@@ -329,13 +217,6 @@ async def resolve_doc_references(
                 and probable_kind == "unknown"
                 and extraction_source == "code_block"
             ) 
-            # or 
-            # (
-            #     ref.get("firstSegment")
-            #     and probable_kind == "type_like"
-            #     and ref.get('functionParamScope')
-            #     and extraction_source == "code_block"
-            # ) 
             or  (
                 root_parent 
                 and root_parent.get("rawText") == root_parent.get("firstSegment")
@@ -345,8 +226,8 @@ async def resolve_doc_references(
         )
 
         if is_firstsegment_unknown or has_callback_param_scope or probable_kind == 'type_like' and not package_uris:
-            if ref.get('rawText') == 'messages' and ref.get('lineStart') == 186:
-                print(candidates)
+            # if ref.get('rawText') == 'messages' and ref.get('lineStart') == 186:
+            #     print(candidates)
             results.append(
                 _make_unresolved(ref_id, raw_text, "Mostly parameters")
             )
@@ -364,7 +245,7 @@ async def resolve_doc_references(
             ref_parent=ref_parent
         )
 
-        # if ref.get('rawText') == 'messages' and ref.get('lineStart') == 186:
+        # if ref.get('rawText') == 'beforeAgent' and ref.get('lineStart') == 51:
         #     print(candidates)
 
         if not candidates:
@@ -379,9 +260,11 @@ async def resolve_doc_references(
             has_parent=has_parent
         )
         
-        # if ref.get('rawText') == 'beforeAgent' and ref.get('lineStart') == 51:
+        # if ref.get('rawText') == 'add_conditional_edges' and ref.get('lineStart') == 665:
+        #     print(candidates, context_activated)
+    
+        # if ref.get('rawText').split("(")[0].strip() == 'set' and ref.get('lineStart') == 182:
         #     print(candidates)
-
 
         # --- Step 3: Filter 2 — Abstract ---
         # When the context filter leaves multiple candidates that are all
@@ -395,10 +278,13 @@ async def resolve_doc_references(
                 class_to_descendants=class_to_descendants,
             )
 
-        # if ref.get('rawText') == 'beforeAgent' and ref.get('lineStart') == 51:
-        #     print(candidates)
+        # if ref.get('rawText').split("(")[0].strip() == 'compile' and ref.get('lineStart') == 713:
+        #     print(candidates, context_activated)
             
         winners = filter_strict(candidates, context_activated, has_parent=has_parent, ref=ref)
+
+        # if ref.get('rawText') == 'tool_call_id' and ref.get('lineStart') == 11:
+        #     print(winners)
 
         candidate_packages = [w.package_uri for w in winners]
         resolved_ref_assoc_types = []
@@ -411,8 +297,8 @@ async def resolve_doc_references(
         
         for e in final_entities:
             e.setdefault('candidatePackages', candidate_packages)
-        if raw_text.split("(")[0].strip() == 'compile' and ref.get('lineStart') == 729:
-            print(raw_text, winners, resolved_ref_assoc_types, '\n', cid_to_context_entities[ref.get('_id')], '\n', final_entities)
+        # if raw_text.split("(")[0].strip() == 'compile' and ref.get('lineStart') == 729:
+        #     print(raw_text, winners, resolved_ref_assoc_types, '\n', cid_to_context_entities[ref.get('_id')], '\n', final_entities)
             # count += 1
         cid_to_context_entities[ref.get('_id')] = final_entities
 
