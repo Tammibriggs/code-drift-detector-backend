@@ -9,7 +9,7 @@ trigger: always_on
 - Comments should explain what the code does, why it exist, any tricky logic.
 
 
-##  Code Entity Extractors (/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/app/extraction)
+##  Code Entity Extractors (app/extraction)
 - When updating any of the language extractors to add a behavior/feature/functionality, always check if other extractors need that specific update based on their own coding conventions/patterns. E.g If you are adding a feature to extracting export aliases from the typescript extractor, check if other language extractors also have a concept of export aliases. If they do also update them to include that feature.
 
 ## Running the pipeline

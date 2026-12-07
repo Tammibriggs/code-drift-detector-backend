@@ -17,7 +17,7 @@ def normalize_term(text):
 
 def analyze_groupings():
     # Path to the test extracted doc references
-    json_path = Path("/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/extracted_doc_refs_test.json")
+    json_path = Path(__file__).resolve().parent.parent / "test" / "extracted_doc_refs_test.json"
     if not json_path.exists():
         print(f"Error: JSON file not found at {json_path}")
         return
@@ -156,7 +156,7 @@ def analyze_groupings():
     print("\n".join(summary))
     
     # Try writing to file, return output data
-    output_file = "/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/scripts/grouping_analysis.log"
+    output_file = Path(__file__).resolve().parent / "grouping_analysis.log"
     try:
         with open(output_file, "w") as f:
             f.write(full_report)

@@ -8,12 +8,12 @@ description: Compiles ground truth traceability links for a specific documentati
 This skill allows the Agent to recover and verify traceability links between documentation and code, and append the verified links to the ground truth dataset.
 
 ## Target Repositories and Directories
-- **Agent Directory:** `/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent`
-- **Documentation:** `/home/tammibriggs/Downloads/langchain-docs/src/oss/langchain`
-- **Source Code (SDKs):** `/home/tammibriggs/Downloads/langchain-sdks`
-- **Ground Truth File:** `/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/ground_truth.json`
-- **Doc Refs Data:** `/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/extracted_doc_refs.json`
-- **Entities Data:** `/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/extracted_entities.json`
+- **Agent Directory:** the root of this repository. The paths below are relative to it.
+- **Documentation:** `test/docs/langchain` (pages copied from `src/oss/langchain` in the LangChain docs repository)
+- **Source Code (SDKs):** `langchain-sdks` (the SDK snapshot downloaded as described in the README)
+- **Ground Truth File:** `ground_truth.json`
+- **Doc Refs Data:** `extracted_doc_refs.json`
+- **Entities Data:** `extracted_entities.json`
 
 ## Workflow Steps
 
@@ -51,7 +51,7 @@ For each valid doc reference:
 - Evaluate the term details (e.g., `probableKind`, `codeBlockLanguage`, `surroundingText` [if available], `parent`, `extractionSource`) to select the correct candidate.
 
 ### 5. Verify via Source Code
-If the details in `extracted_entities.json` are not sufficient to confidently confirm the link, use the `view_file` tool to inspect the source code within `/home/tammibriggs/Downloads/langchain-sdks` (using the candidate's `filePath`) to guarantee it is the exact entity being described in the docs.
+If the details in `extracted_entities.json` are not sufficient to confidently confirm the link, use the `view_file` tool to inspect the source code within `langchain-sdks` (using the candidate's `filePath`) to guarantee it is the exact entity being described in the docs.
 
 ### 6. Append to Ground Truth
 Once a reference is confidently resolved, append its results to the ground truth array in `ground_truth.json`.

@@ -99,8 +99,8 @@ def scan_docs(docs_path: Path, target_names: List[str]):
     print("="*50)
 
 if __name__ == "__main__":
-    # Default docs path from run_pipeline.py pattern
-    default_docs = "/home/tammibriggs/Downloads/langchain-docs-main"
+    # Default docs path, the same as run_pipeline.py's default
+    default_docs = os.path.join(project_root, "test", "docs", "langchain")
     
     docs_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(default_docs)
     

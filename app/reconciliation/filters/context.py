@@ -175,8 +175,6 @@ def filter_by_context(
                         #         print("new:", entities, set(matched), similar_entity_packages, (cid, ctx_ref_name))
                         return list(set(matched)),  "context_direct"
 
-        # if ref.get('rawText').split("(")[0].strip() == 'toolCalls' and ref.get('lineStart') == 27 and ref.get('filePath') == '/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain/frontend/tool-calling.mdx':
-        #                 print(matched)
         # 2. Context Hierarchy Filter (Ancestors of the Class)
         for cid, entities in context_entities.items():
             if ancestor_filter:

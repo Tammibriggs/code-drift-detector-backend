@@ -25,6 +25,7 @@ test-src.py
 lists.md
 test_failures.log
 resolution_results.json
+grouping_analysis.log
 
 # SDK snapshot downloaded for the local pipeline run (see README)
 /langchain-sdks
