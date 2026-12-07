@@ -1,5 +1,5 @@
 """
-FastAPI application entry point for the FluentDocs Agent.
+FastAPI application entry point for the DocAnchor Engine.
 Handles long-running tasks like code entity extraction and documentation scanning.
 """
 
@@ -21,7 +21,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="FluentDocs Agent",
+    title="DocAnchor Engine",
     description="Code entity extraction and documentation analysis engine.",
     version="0.1.0",
     lifespan=lifespan,
@@ -43,7 +43,7 @@ app.include_router(scan_router, prefix="/scan", tags=["Scan"])
 @app.get("/health")
 async def health_check():
     """Simple health check endpoint."""
-    return {"status": "ok", "service": "fluentdocs-agent"}
+    return {"status": "ok", "service": "docanchor-engine"}
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ from pydantic import Field
 
 
 class Settings(BaseSettings):
-    """All environment variables used by the fluentdocs-agent."""
+    """All environment variables used by the docanchor-engine."""
 
     # Environment
     env: str = Field(default="development", alias="ENV")

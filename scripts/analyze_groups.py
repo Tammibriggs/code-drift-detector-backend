@@ -113,7 +113,7 @@ def analyze_groupings():
 
     # Compile the summary report
     summary = []
-    summary.append("=== FLUENTDOCS REFERENCE GROUPING ANALYSIS ===")
+    summary.append("=== DOCANCHOR REFERENCE GROUPING ANALYSIS ===")
     summary.append(f"Total References Processed: {total_refs}")
     summary.append(f"Total Unique Global Groups: {total_groups}")
     summary.append(f"Average References per Group: {total_refs / total_groups:.2f}")

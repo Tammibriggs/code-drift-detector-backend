@@ -241,7 +241,7 @@ wheels = [
 ]
 
 [[package]]
-name = "fluentdocs-agent"
+name = "docanchor-engine"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
