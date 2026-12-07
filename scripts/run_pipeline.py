@@ -137,27 +137,62 @@ def extract_doc_refs(docs_path: Path) -> List[Dict[str, Any]]:
             
     return all_refs
 
+def run_test_script(script_path: Path, script_args: List[str], summary_markers: tuple) -> str | None:
+    """Run one extraction test script. Return its full output if it failed, otherwise None."""
+    result = subprocess.run([sys.executable, str(script_path), *script_args], capture_output=True, text=True)
+    if result.returncode == 0:
+        # If passed, print the clean output
+        print(result.stdout)
+        return None
+
+    # Print a concise summary instead of spamming hundreds of lines of JSON
+    summary_lines = [
+        line for line in result.stdout.splitlines()
+        if any(marker in line for marker in summary_markers)
+    ]
+    print("\n" + "\n".join(summary_lines))
+
+    output = result.stdout
+    if result.stderr:
+        output += "\n=== STDERR ===\n" + result.stderr
+    return output
+
+
 async def main():
     parser = argparse.ArgumentParser(description="Consolidated Extraction and Resolution Pipeline")
-    parser.add_argument("--src", default="/home/tammibriggs/Downloads/langchain-sdks", help="Path to source code directory")
-    parser.add_argument("--docs", default="/home/tammibriggs/Desktop/Code/Python/fluentdocs-agent/test/docs/langchain", help="Path to documentation directory or file")
+    parser.add_argument("--src", default=os.path.join(project_root, "langchain-sdks"), help="Path to source code directory")
+    parser.add_argument("--docs", default=os.path.join(project_root, "test", "docs", "langchain"), help="Path to documentation directory or file")
     parser.add_argument("--output", default="resolution_results.json", help="Output JSON file for results")
     parser.add_argument("--report", default="pipeline_report.txt", help="Output report file")
-    parser.add_argument("--gt", default="langchain_ground_truth.json", help="Path to ground truth JSON file for evaluation")
+    parser.add_argument("--gt", default=os.path.join(project_root, "langchain_ground_truth.json"), help="Path to ground truth JSON file for evaluation")
     parser.add_argument("--eval-report", default="evaluation_report.log", help="Path to evaluation report file")
     parser.add_argument("--language", help="Override primary language for stdlib filtering")
-    parser.add_argument("--allow-llm", action="store_true", help="Skip LLM parameter resolution")
+    parser.add_argument("--allow-llm", action="store_true", help="Turn on LLM parameter resolution (needs GEMINI_API_KEY)")
     parser.add_argument(
         "--cached-refs",
         action="store_true",
         help="Reuse extracted_doc_refs.json if it exists instead of re-extracting doc refs"
     )
-    
+    parser.add_argument(
+        "--run-tests",
+        action="store_true",
+        help="After the run, check doc ref and code entity extraction against the reference files in test/"
+    )
+
     args = parser.parse_args()
-    
+
     src_path = Path(args.src)
     docs_path = Path(args.docs)
-    
+
+    # Fail early with a clear message instead of extracting nothing
+    if not src_path.exists():
+        print(f"Source folder not found: {src_path}")
+        print("Download the SDK snapshot as described in the README, or pass --src.")
+        sys.exit(1)
+    if not docs_path.exists():
+        print(f"Docs folder not found: {docs_path}")
+        sys.exit(1)
+
     start_time = time.time()
     
     print(f"--- Starting Pipeline ---")
@@ -387,13 +422,15 @@ async def main():
     
 
         
+    doc_refs_path = Path("extracted_doc_refs.json")
     try:
-        with open("extracted_doc_refs.json", "w") as f:
+        with open(doc_refs_path, "w") as f:
             json.dump(doc_refs, f, indent=2)
         with open("extracted_doc_refs_view.json", "w") as f:
             json.dump(clean_doc_refs, f, indent=2)
     except OSError:
-        with open("/tmp/extracted_doc_refs.json", "w") as f:
+        doc_refs_path = Path("/tmp/extracted_doc_refs.json")
+        with open(doc_refs_path, "w") as f:
             json.dump(clean_doc_refs, f, indent=2)
         print("Warning: Wrote extracted_doc_refs.json to /tmp due to read-only filesystem")
         
@@ -411,7 +448,7 @@ async def main():
     execution_time = time.time() - start_time
     
     with open(f"{args.report}", "w") as f:
-        f.write("=== FluentDocs Pipeline Report ===\n")
+        f.write("=== DocAnchor Pipeline Report ===\n")
         f.write(f"Source: {args.src}\n")
         f.write(f"Docs: {args.docs}\n")
         f.write(f"Execution Time: {execution_time / 60:.2f} minutes\n")
@@ -456,75 +493,43 @@ async def main():
     except Exception as e:
         print(f"Error running evaluation: {e}")
         
-    # Run the automated doc extraction tests
-    test_script_path = Path(__file__).parent.parent / "test" / "test_extracted_doc_refs.py"
-    if test_script_path.exists():
-        result = subprocess.run([sys.executable, str(test_script_path)], capture_output=True, text=True)
-        if result.returncode != 0:
-            # Log the full detailed output locally to test_failures.log
-            log_path = Path("test_failures.log")
-            try:
-                with open(log_path, "w") as lf:
-                    lf.write(result.stdout)
-                    if result.stderr:
-                        lf.write("\n=== STDERR ===\n")
-                        lf.write(result.stderr)
-            except OSError:
-                log_path = Path("/tmp/test_failures.log")
-                with open(log_path, "w") as lf:
-                    lf.write(result.stdout)
-                    if result.stderr:
-                        lf.write("\n=== STDERR ===\n")
-                        lf.write(result.stderr)
-            
-            # Print a concise summary instead of spamming 900+ lines of JSON
-            summary_lines = []
-            for line in result.stdout.splitlines():
-                if "❌ Error:" in line or "Length check" in line or "Running Doc Ref" in line:
-                    summary_lines.append(line)
-            
-            print("\n" + "\n".join(summary_lines))
-            print(f"\n❌ Pipeline failed because the automated doc extraction tests failed.")
-            print(f"Detailed failure logs saved to: {log_path.resolve()}")
-            sys.exit(result.returncode)
-        else:
-            # If passed, print the clean output
-            print(result.stdout)
+    # Optional extraction tests: compare this run's doc refs and a fresh
+    # extraction of test/codes with the reference files in test/.
+    if args.run_tests:
+        test_dir = Path(__file__).resolve().parent.parent / "test"
+        failures = []
 
-    # Run the automated code entity extraction tests
-    entity_test_script_path = Path(__file__).parent.parent / "test" / "test_extracted_entities.py"
-    if entity_test_script_path.exists():
-        result = subprocess.run([sys.executable, str(entity_test_script_path)], capture_output=True, text=True)
-        if result.returncode != 0:
+        doc_ref_output = run_test_script(
+            test_dir / "test_extracted_doc_refs.py",
+            ["--extracted", str(doc_refs_path)],
+            ("❌ Error:", "Length check", "Running Doc Ref"),
+        )
+        if doc_ref_output is not None:
+            failures.append(("Doc ref extraction tests", doc_ref_output))
+
+        entity_output = run_test_script(
+            test_dir / "test_extracted_entities.py",
+            [],
+            ("❌ Error:", "Length check", "Running Code Entity"),
+        )
+        if entity_output is not None:
+            failures.append(("Code entity extraction tests", entity_output))
+
+        if failures:
             # Log the full detailed output locally to test_failures.log
+            log_text = "\n\n".join(f"=== {name} ===\n{output}" for name, output in failures)
             log_path = Path("test_failures.log")
             try:
-                with open(log_path, "w") as lf:
-                    lf.write(result.stdout)
-                    if result.stderr:
-                        lf.write("\n=== STDERR ===\n")
-                        lf.write(result.stderr)
+                log_path.write_text(log_text)
             except OSError:
                 log_path = Path("/tmp/test_failures.log")
-                with open(log_path, "w") as lf:
-                    lf.write(result.stdout)
-                    if result.stderr:
-                        lf.write("\n=== STDERR ===\n")
-                        lf.write(result.stderr)
-            
-            # Print a concise summary instead of spamming JSON lines
-            summary_lines = []
-            for line in result.stdout.splitlines():
-                if "❌ Error:" in line or "Length check" in line or "Running Code Entity" in line:
-                    summary_lines.append(line)
-            
-            print("\n" + "\n".join(summary_lines))
-            print(f"\n❌ Pipeline failed because the automated code entity extraction tests failed.")
+                log_path.write_text(log_text)
+
+            for name, _ in failures:
+                print(f"\n❌ {name} failed.")
             print(f"Detailed failure logs saved to: {log_path.resolve()}")
-            sys.exit(result.returncode)
-        else:
-            # If passed, print the clean output
-            print(result.stdout)
-            
+            sys.exit(1)
+
+
 if __name__ == "__main__":
     asyncio.run(main())

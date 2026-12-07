@@ -169,22 +169,22 @@ def print_diff(expected, actual):
 
 def run_tests():
     """
-    Perform code entity extraction on the langchain test directory, save the results
+    Perform code entity extraction on the SDK files in test/codes, save the results
     to test/extracted_entities.json, and validate them against the golden reference
     test/extracted_entities_test.json.
     """
     test_dir = Path(__file__).resolve().parent
-    langchain_dir = test_dir / "codes" / "langchain"
+    codes_dir = test_dir / "codes"
     test_file = test_dir / "extracted_entities_test.json"
     extracted_file = test_dir / "extracted_entities.json"
 
-    # Step 1: Run entity extraction on the langchain directory
-    print(f"Extracting code entities from {langchain_dir}...")
-    if not langchain_dir.exists():
-        print(f"Error: Langchain directory {langchain_dir} does not exist.")
+    # Step 1: Run entity extraction on the SDK files in test/codes
+    print(f"Extracting code entities from {codes_dir}...")
+    if not codes_dir.exists():
+        print(f"Error: Code directory {codes_dir} does not exist.")
         return 1
 
-    extracted_entities = extract_code_entities(langchain_dir)
+    extracted_entities = extract_code_entities(codes_dir)
 
     # Step 2: Save the result to test/extracted_entities.json
     print(f"Saving extracted entities to {extracted_file}...")

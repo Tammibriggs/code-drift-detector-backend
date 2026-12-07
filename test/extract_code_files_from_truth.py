@@ -12,14 +12,19 @@ if project_root not in sys.path:
 from app.constants import PACKAGE_FILES
 
 def extract_code_files_from_truth():
-    script_dir = Path(__file__).parent
+    script_dir = Path(__file__).resolve().parent
 
-    parser = argparse.ArgumentParser(description="Consolidated Extraction and Resolution Pipeline")
-    parser.add_argument("--ground_truth", default="langchain_ground_truth.json", help="Path to ground truth JSON file for evaluation")
-    parser.add_argument("--source_root", default="/home/tammibriggs/Downloads/langchain-sdks", help="Root directory where source files are located")
-    parser.add_argument("--output_dir", default=str(script_dir / "copied-source"), help="Output directory for copied files")
+    parser = argparse.ArgumentParser(description="Copy the SDK files that the ground truth links to into test/codes, for the code entity extraction test")
+    parser.add_argument("--ground_truth", default=str(Path(project_root) / "langchain_ground_truth.json"), help="Path to ground truth JSON file for evaluation")
+    parser.add_argument("--source_root", default=str(Path(project_root) / "langchain-sdks"), help="Root directory where source files are located (the SDK snapshot from the README)")
+    parser.add_argument("--output_dir", default=str(script_dir / "codes"), help="Output directory for copied files")
 
     args = parser.parse_args()
+
+    if not Path(args.source_root).exists():
+        print(f"Source folder not found: {args.source_root}")
+        print("Download the SDK snapshot as described in the README, or pass --source_root.")
+        sys.exit(1)
 
     with open(args.ground_truth, "r") as f:
         gt_refs = json.load(f)

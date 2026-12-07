@@ -26,6 +26,9 @@ lists.md
 test_failures.log
 resolution_results.json
 
+# SDK snapshot downloaded for the local pipeline run (see README)
+/langchain-sdks
+
 # Virtual environments
 .venv
 

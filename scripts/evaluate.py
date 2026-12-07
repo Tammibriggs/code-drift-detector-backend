@@ -18,6 +18,21 @@ def normalize_path(path: str) -> str:
     return Path(path).as_posix().lower()
 
 
+def same_page(path1: str, path2: str) -> bool:
+    """
+    Check if two doc page paths point to the same page.
+
+    The ground truth stores page paths relative to the project root
+    (test/docs/langchain/...), while results keep the path the pipeline was
+    given, which can be relative or absolute. The paths match when the shorter
+    one equals the end of the longer one, compared folder by folder.
+    """
+    parts1 = Path(normalize_path(path1)).parts
+    parts2 = Path(normalize_path(path2)).parts
+    n = min(len(parts1), len(parts2))
+    return n > 0 and parts1[-n:] == parts2[-n:]
+
+
 def normalize_term(text: Optional[str]) -> str:
     """
     Extracts the base term by removing any text after the first curly brace '{'.
@@ -33,9 +48,6 @@ def normalize_term(text: Optional[str]) -> str:
 
 def compare_refs(ref1: Dict[str, Any], ref2: Dict[str, Any]) -> bool:
     """Check if two doc references match (filePath, line, text)."""
-    path1 = normalize_path(ref1.get("filePath", ""))
-    path2 = normalize_path(ref2.get("filePath", ""))
-
     # FIX #5: Normalise to a single line-number value so that refs using
     # "lineStart" and refs using "line" can still be compared correctly.
     line1 = ref1.get("lineStart") if ref1.get("lineStart") is not None else ref1.get("line")
@@ -44,7 +56,11 @@ def compare_refs(ref1: Dict[str, Any], ref2: Dict[str, Any]) -> bool:
     t1 = normalize_term(ref1.get("rawText", ref1.get("text", "")))
     t2 = normalize_term(ref2.get("rawText", ref2.get("text", "")))
 
-    return (path1.endswith(path2) or path2.endswith(path1)) and line1 == line2 and t1 == t2
+    return (
+        line1 == line2
+        and t1 == t2
+        and same_page(ref1.get("filePath", ""), ref2.get("filePath", ""))
+    )
 
 
 def get_resolutions(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -142,21 +158,29 @@ def evaluate(
     with open(gt_path) as f:
         ground_truth = json.load(f)
 
+    # Match each page in the results to its page in the ground truth. The
+    # report lists every page under its ground truth path, so a page's results
+    # and misses stay together whatever form of path the pipeline was given.
+    gt_pages = {
+        (gt if "rawText" in gt else gt.get("doc_ref", {})).get("filePath", "")
+        for gt in ground_truth
+    }
+    page_labels: Dict[str, str] = {}
+    for res in results:
+        res_page = res.get("doc_ref", {}).get("filePath")
+        if res_page and res_page not in page_labels:
+            page_labels[res_page] = next(
+                (gt_page for gt_page in gt_pages if same_page(res_page, gt_page)),
+                res_page,
+            )
+
     # Filter ground truth to only include references from files that appear in
     # the results (i.e. files that were actually processed).
-    results_files = {
-        normalize_path(res["doc_ref"].get("filePath", ""))
-        for res in results
-        if res.get("doc_ref", {}).get("filePath")
-    }
-
-    filtered_ground_truth = []
-    for gt in ground_truth:
-        gt_ref  = gt if "rawText" in gt else gt.get("doc_ref", {})
-        gt_file = normalize_path(gt_ref.get("filePath", ""))
-        if gt_file in results_files:
-            filtered_ground_truth.append(gt)
-    ground_truth = filtered_ground_truth
+    processed_pages = set(page_labels.values())
+    ground_truth = [
+        gt for gt in ground_truth
+        if (gt if "rawText" in gt else gt.get("doc_ref", {})).get("filePath", "") in processed_pages
+    ]
 
     tp = 0
     fp = 0
@@ -169,7 +193,7 @@ def evaluate(
 
     for res in results:
         doc_ref      = res["doc_ref"]
-        res_file_path = doc_ref.get("filePath", "Unknown File")
+        res_file_path = page_labels.get(doc_ref.get("filePath"), doc_ref.get("filePath", "Unknown File"))
         res_line      = doc_ref.get("lineStart", doc_ref.get("line", "?"))
         resolutions   = get_resolutions(res)
 
@@ -292,7 +316,7 @@ def evaluate(
     time_str = format_time(execution_time)
 
     with open(report_path, "w") as f:
-        f.write("=== FluentDocs Evaluation Report ===\n\n")
+        f.write("=== DocAnchor Evaluation Report ===\n\n")
         if time_str:
             f.write(f"Link Recovery Time: {time_str}\n\n")
         f.write(f"Precision: {precision:.2%}\n")

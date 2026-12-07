@@ -1,7 +1,17 @@
+import argparse
 import json
 import sys
 from pathlib import Path
 from difflib import SequenceMatcher
+
+# Add project root to sys.path to allow running from scripts/ or test/ directory
+project_root = Path(__file__).resolve().parent.parent
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
+
+from scripts.evaluate import same_page
+
+REFERENCE_FILE = Path(__file__).resolve().parent / "extracted_doc_refs_test.json"
 
 
 def freeze_context(context):
@@ -125,14 +135,13 @@ def print_diff(expected, actual):
 
 def run_tests(
     extracted_file="extracted_doc_refs.json",
-    test_file="test/extracted_doc_refs_test.json"
+    test_file=REFERENCE_FILE,
 ):
-    # Check in /tmp first to prefer the newly generated file in sandbox/read-only environments
-    tmp_path = Path("/tmp") / extracted_file
-    if tmp_path.exists():
+    extracted_path = Path(extracted_file)
+    # Fall back to /tmp, where the pipeline writes the file on a read-only filesystem
+    tmp_path = Path("/tmp") / extracted_path.name
+    if not extracted_path.exists() and tmp_path.exists():
         extracted_path = tmp_path
-    else:
-        extracted_path = Path(extracted_file)
 
     test_path = Path(test_file)
 
@@ -151,6 +160,20 @@ def run_tests(
         test_refs = json.load(f)
 
     print(f"\n--- Running Doc Ref Extraction Tests ---")
+
+    # The reference file stores page paths relative to the project root
+    # (test/docs/langchain/...), while the pipeline keeps the path it was
+    # given, which can be absolute. Label each extracted page with its path
+    # in the reference file so the comparisons below line up.
+    test_pages = {r.get("filePath") for r in test_refs if r.get("filePath")}
+    page_labels = {}
+    for r in extracted_refs:
+        page = r.get("filePath")
+        if not page:
+            continue
+        if page not in page_labels:
+            page_labels[page] = next((tp for tp in test_pages if same_page(page, tp)), page)
+        r["filePath"] = page_labels[page]
 
     extracted_files = {
         r.get("filePath")
@@ -202,8 +225,9 @@ def run_tests(
         for idx, item in enumerate(missing_refs, start=1):
             expected = item["expected"]
             closest = item["closest"]
-            expected['filePath'] = f"{expected.get('filePath', "")}:{expected.get('lineStart', 0)}"
-            closest['filePath'] = f"{closest.get('filePath', "")}:{closest.get('lineStart', 0)}"
+            expected['filePath'] = f"{expected.get('filePath', '')}:{expected.get('lineStart', 0)}"
+            if closest:
+                closest['filePath'] = f"{closest.get('filePath', '')}:{closest.get('lineStart', 0)}"
 
             print("\n" + "=" * 80)
             print(f"Missing Reference #{idx}")
@@ -234,4 +258,8 @@ def run_tests(
 
 
 if __name__ == "__main__":
-    sys.exit(run_tests())
+    parser = argparse.ArgumentParser(description="Check extracted doc refs against the reference file")
+    parser.add_argument("--extracted", default="extracted_doc_refs.json", help="Doc refs written by a pipeline run")
+    parser.add_argument("--reference", default=str(REFERENCE_FILE), help="Reference doc refs to compare against")
+    args = parser.parse_args()
+    sys.exit(run_tests(args.extracted, args.reference))
